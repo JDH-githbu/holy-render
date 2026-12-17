@@ -292,14 +292,17 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         },
 
         Commands::ExportKit(args) => {
-            let (cluster, _src) = match ClusterConfig::discover_and_load(cfg_path) {
+            let (mut cluster, src) = match ClusterConfig::discover_and_load(cfg_path) {
                 Ok(c) => c,
                 Err(_) => {
-                    // Initialize a host config if none exists yet so export-kit works on first run too
                     let (hc, p) = HostConfig::load_or_init(None, None, None, None, None)?;
                     (hc.cluster, p)
                 }
             };
+            // Refresh physical LAN host_hints when exporting from local host.json
+            if src == holy_render::config::host_config_path() {
+                cluster.host_hints = holy_render::config::build_host_hints(cluster.tcp_port);
+            }
             let (out_path, size) = export_agent_kit_zip(&cluster, &args.out)?;
             if json_mode {
                 println!(
