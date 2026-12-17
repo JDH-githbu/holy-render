@@ -1,0 +1,16 @@
+pub mod agent_setup;
+pub mod cas;
+pub mod cli;
+pub mod client;
+pub mod config;
+pub mod crypto;
+pub mod dashboard;
+pub mod discovery;
+pub mod doctor;
+pub mod engines;
+pub mod hardware;
+pub mod host;
+pub mod kit;
+pub mod mcp;
+pub mod protocol;
+pub mod scheduler;

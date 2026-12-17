@@ -1,0 +1,187 @@
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use anyhow::{bail, Context, Result};
+use tokio::sync::oneshot;
+
+use crate::engines::LocalTaskResult;
+use crate::protocol::TaskPayload;
+
+/// Built-in command presets for popular external renderers.
+pub fn preset_command_template(preset: &str) -> Option<&'static str> {
+    match preset.trim().to_lowercase().as_str() {
+        "after-effects" | "ae" | "aerender" => {
+            Some(r#"aerender -project "{input}" -s {start} -e {end} -output "{output}""#)
+        }
+        "cinema4d" | "c4d" => {
+            Some(r#"Commandline -render "{input}" -frame {start} {end} -oimage "{output}""#)
+        }
+        "maya" => Some(r#"Render -s {start} -e {end} -rd "{output_dir}" "{input}""#),
+        "houdini" | "hrender" => {
+            Some(r#"hrender -e -f {start} {end} -o "{output}" "{input}""#)
+        }
+        "hyperframes" => {
+            Some(r#"npx hyperframes render "{input}" --start {start} --end {end} --out "{output}""#)
+        }
+        _ => None,
+    }
+}
+
+pub fn render_command_template(
+    template: &str,
+    input: &Path,
+    output: &Path,
+    output_dir: &Path,
+    frame_start: i32,
+    frame_end: i32,
+) -> String {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    template
+        .replace("{input}", &input.to_string_lossy())
+        .replace("{output}", &output.to_string_lossy())
+        .replace("{output_dir}", &output_dir.to_string_lossy())
+        .replace("{frame}", &frame_start.to_string())
+        .replace("{start}", &frame_start.to_string())
+        .replace("{end}", &frame_end.to_string())
+        .replace("{threads}", &threads.to_string())
+}
+
+pub async fn execute_custom_task<F>(
+    payload: &TaskPayload,
+    workspace_dir: &Path,
+    output_dir: &Path,
+    mut cancel_rx: oneshot::Receiver<()>,
+    on_progress: F,
+) -> Result<LocalTaskResult>
+where
+    F: Fn(f32, String) + Send + Sync + 'static,
+{
+    let TaskPayload::CustomCommand {
+        input_rel_path,
+        command_template,
+        frame_start,
+        frame_end,
+        output_filename,
+        env_vars,
+    } = payload
+    else {
+        bail!("Non-Custom payload passed to execute_custom_task");
+    };
+
+    let input_full = if input_rel_path == "." {
+        workspace_dir.to_path_buf()
+    } else {
+        workspace_dir.join(input_rel_path)
+    };
+    let output_full = output_dir.join(output_filename);
+    if let Some(parent) = output_full.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let rendered_cmd = render_command_template(
+        command_template,
+        &input_full,
+        &output_full,
+        output_dir,
+        *frame_start,
+        *frame_end,
+    );
+
+    let mut cmd = if cfg!(windows) {
+        let mut c = tokio::process::Command::new("cmd");
+        #[cfg(windows)]
+        {
+            c.arg("/S").arg("/C").raw_arg(format!("\"{rendered_cmd}\""));
+        }
+        c
+    } else {
+        let mut c = tokio::process::Command::new("sh");
+        c.arg("-c").arg(&rendered_cmd);
+        c
+    };
+
+    cmd.current_dir(workspace_dir)
+        .env("HOLY_INPUT", &input_full)
+        .env("HOLY_OUTPUT", &output_full)
+        .env("HOLY_OUTPUT_DIR", output_dir)
+        .env("HOLY_FRAME", frame_start.to_string())
+        .env("HOLY_FRAME_START", frame_start.to_string())
+        .env("HOLY_FRAME_END", frame_end.to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    for (k, v) in env_vars {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Failed to spawn custom command: {rendered_cmd}"))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let out_task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut s = String::new();
+        if let Some(mut so) = stdout {
+            let _ = so.read_to_string(&mut s).await;
+        }
+        s
+    });
+    let err_task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut s = String::new();
+        if let Some(mut se) = stderr {
+            let _ = se.read_to_string(&mut s).await;
+        }
+        s
+    });
+
+    tokio::select! {
+        _ = &mut cancel_rx => {
+            let _ = child.kill().await;
+            bail!("Custom task cancelled");
+        }
+        res = child.wait() => {
+            let status = res?;
+            let stderr_s = err_task.await.unwrap_or_default();
+            let stdout_s = out_task.await.unwrap_or_default();
+            if !status.success() {
+                bail!(
+                    "Custom command failed (exit {:?}): {} {}",
+                    status.code(),
+                    stderr_s.trim(),
+                    stdout_s.trim()
+                );
+            }
+        }
+    };
+
+    // Collect either the explicit expected output file or any files created in output_dir
+    let mut files: Vec<PathBuf> = Vec::new();
+    if output_full.is_file() {
+        files.push(output_full);
+    } else {
+        for entry in walkdir::WalkDir::new(output_dir).into_iter().flatten() {
+            if entry.file_type().is_file() {
+                files.push(entry.into_path());
+            }
+        }
+    }
+
+    if files.is_empty() {
+        bail!(
+            "Custom command succeeded but produced no files in {}",
+            output_dir.display()
+        );
+    }
+
+    on_progress(100.0, "Done (custom CLI)".to_string());
+    Ok(LocalTaskResult {
+        output_files: files,
+        device_used: "CLI".to_string(),
+    })
+}

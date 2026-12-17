@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Holy Render — LAN Cluster Telemetry</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --bg-elev: #121722;
+    --bg-card: #161c2a;
+    --border: #252e42;
+    --text: #e6ecf5;
+    --muted: #8b97ad;
+    --amber: #f59e0b;
+    --amber-dim: rgba(245, 158, 11, 0.16);
+    --emerald: #10b981;
+    --emerald-dim: rgba(16, 185, 129, 0.16);
+    --cyan: #06b6d4;
+    --cyan-dim: rgba(6, 182, 212, 0.16);
+    --rose: #f43f5e;
+    --rose-dim: rgba(244, 63, 94, 0.16);
+    --radius: 12px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: radial-gradient(1200px 600px at 15% -10%, rgba(245, 158, 11, 0.08), transparent 60%),
+                radial-gradient(900px 500px at 90% 0%, rgba(6, 182, 212, 0.07), transparent 55%),
+                var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.5;
+    min-height: 100vh;
+    padding: 24px;
+  }
+  .shell { max-width: 1360px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 16px; padding: 18px 22px; background: var(--bg-elev);
+    border: 1px solid var(--border); border-radius: var(--radius);
+  }
+  .brand { display: flex; align-items: center; gap: 14px; }
+  .logo {
+    width: 40px; height: 40px; border-radius: 10px;
+    background: linear-gradient(135deg, #f59e0b, #ea580c);
+    display: grid; place-items: center; font-weight: 800; color: #0b0e14;
+    font-family: var(--mono); font-size: 16px; box-shadow: 0 0 24px rgba(245,158,11,0.3);
+  }
+  .brand h1 { font-size: 19px; letter-spacing: 0.02em; font-weight: 700; }
+  .brand .sub { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+  .header-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px;
+    border-radius: 999px; font-size: 12px; font-family: var(--mono);
+    background: var(--bg-card); border: 1px solid var(--border); color: var(--muted);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.live { background: var(--emerald); box-shadow: 0 0 10px var(--emerald); animation: pulse 2s infinite; }
+  .dot.err { background: var(--rose); }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+  .btn {
+    cursor: pointer; border: 1px solid var(--border); background: var(--bg-card);
+    color: var(--text); padding: 8px 14px; border-radius: 8px; font-size: 13px;
+    font-weight: 600; transition: all 0.15s ease; text-decoration: none;
+    display: inline-flex; align-items: center; gap: 8px;
+  }
+  .btn:hover { border-color: var(--amber); background: #1d2538; }
+  .btn-primary {
+    background: linear-gradient(135deg, #f59e0b, #d97706); color: #0b0e14;
+    border-color: transparent;
+  }
+  .btn-primary:hover { filter: brightness(1.08); border-color: transparent; }
+
+  .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; }
+  .stat {
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 16px 18px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .stat .k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+  .stat .v { font-size: 26px; font-weight: 700; font-family: var(--mono); }
+  .stat .d { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+
+  .main-grid { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 18px; }
+  @media (max-width: 960px) { .main-grid { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 18px 20px; display: flex; flex-direction: column; gap: 14px;
+  }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .card-head h2 { font-size: 14px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); }
+
+  .nodes-list { display: flex; flex-direction: column; gap: 12px; }
+  .node {
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .node-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .node-name { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+  .badge {
+    font-size: 11px; font-family: var(--mono); padding: 2px 8px; border-radius: 6px;
+    font-weight: 600;
+  }
+  .badge-host { background: var(--amber-dim); color: var(--amber); }
+  .badge-client { background: var(--cyan-dim); color: var(--cyan); }
+  .badge-ok { background: var(--emerald-dim); color: var(--emerald); }
+  .node-meta { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+  .bars { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .bar-wrap { display: flex; flex-direction: column; gap: 4px; font-size: 11px; font-family: var(--mono); color: var(--muted); }
+  .bar-track { height: 7px; border-radius: 99px; background: #0c1018; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--cyan), var(--amber)); transition: width 0.35s ease; }
+
+  .engines-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .engine-chip {
+    font-family: var(--mono); font-size: 12px; padding: 6px 10px; border-radius: 8px;
+    background: var(--bg-card); border: 1px solid var(--border);
+    display: inline-flex; align-items: center; gap: 8px;
+  }
+
+  .tile-map {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(38px, 1fr)); gap: 6px;
+  }
+  .tile {
+    height: 32px; border-radius: 6px; font-family: var(--mono); font-size: 11px;
+    display: grid; place-items: center; border: 1px solid var(--border);
+    background: #101521; color: var(--muted); transition: all 0.2s ease;
+  }
+  .tile.running-host { background: var(--amber-dim); border-color: var(--amber); color: var(--amber); animation: pulse 1.2s infinite; }
+  .tile.running-local { background: var(--cyan-dim); border-color: var(--cyan); color: var(--cyan); animation: pulse 1.2s infinite; }
+  .tile.done-host { background: rgba(245, 158, 11, 0.25); border-color: var(--amber); color: #fde68a; }
+  .tile.done-local { background: rgba(6, 182, 212, 0.25); border-color: var(--cyan); color: #a5f3fc; }
+  .tile.failed { background: var(--rose-dim); border-color: var(--rose); color: var(--rose); }
+
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .sw { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+
+  .preview-box {
+    background: #090c12; border: 1px solid var(--border); border-radius: 10px;
+    min-height: 180px; display: grid; place-items: center; overflow: hidden; color: var(--muted);
+    font-family: var(--mono); font-size: 12px;
+  }
+  .preview-box img { max-width: 100%; max-height: 280px; display: block; object-fit: contain; }
+
+  .log-box {
+    background: #090c12; border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px; font-family: var(--mono); font-size: 12px; height: 220px;
+    overflow-y: auto; display: flex; flex-direction: column; gap: 4px;
+  }
+  .log-line { color: #cbd5e1; white-space: pre-wrap; word-break: break-word; }
+  .log-line .ts { color: var(--muted); margin-right: 8px; }
+  .empty { color: var(--muted); font-size: 13px; padding: 14px 0; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <div class="brand">
+      <div class="logo">HR</div>
+      <div>
+        <h1>Holy Render</h1>
+        <div class="sub" id="clusterSubtitle">LAN Distributed Render Cluster</div>
+      </div>
+    </div>
+    <div class="header-actions">
+      <div class="pill"><span class="dot" id="wsDot"></span><span id="wsLabel">Connecting...</span></div>
+      <a class="btn btn-primary" href="/api/export-kit" download="holy-render-agent-kit.zip">Download Agent Kit (.zip)</a>
+    </div>
+  </header>
+
+  <section class="stats-grid">
+    <div class="stat">
+      <div class="k">Cluster Power</div>
+      <div class="v" id="statPower">--</div>
+      <div class="d" id="statNodes">0 active nodes</div>
+    </div>
+    <div class="stat">
+      <div class="k">Active Job Progress</div>
+      <div class="v" id="statProgress">IDLE</div>
+      <div class="d" id="statJobName">Waiting for render job</div>
+    </div>
+    <div class="stat">
+      <div class="k">Tasks Completed</div>
+      <div class="v" id="statTasks">0 / 0</div>
+      <div class="d" id="statRescues">0 straggler rescues</div>
+    </div>
+    <div class="stat">
+      <div class="k">BLAKE3 CAS Cache</div>
+      <div class="v" id="statCache">--</div>
+      <div class="d" id="statEndpoints">LAN listening</div>
+    </div>
+  </section>
+
+  <section class="main-grid">
+    <div style="display:flex; flex-direction:column; gap:18px;">
+      <div class="card">
+        <div class="card-head">
+          <h2>Connected Nodes &amp; Hardware</h2>
+          <span class="pill" id="clusterIdPill">cluster: --</span>
+        </div>
+        <div class="nodes-list" id="nodesList">
+          <div class="empty">Loading cluster telemetry...</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Live Render Frame / Tile Map</h2>
+          <div class="legend">
+            <span><i class="sw" style="background:var(--amber)"></i>Host PC</span>
+            <span><i class="sw" style="background:var(--cyan)"></i>Client PC</span>
+            <span><i class="sw" style="background:#252e42"></i>Pending</span>
+          </div>
+        </div>
+        <div class="tile-map" id="tileMap">
+          <div class="empty">No active render tasks yet. Submit a job via CLI or MCP to watch both PCs render live.</div>
+        </div>
+      </div>
+    </div>
+
+    <div style="display:flex; flex-direction:column; gap:18px;">
+      <div class="card">
+        <div class="card-head">
+          <h2>Render Engines (Host)</h2>
+          <div style="display:flex; gap:6px;">
+            <button class="btn" onclick="installEngine('ffmpeg')">+ Portable FFmpeg</button>
+            <button class="btn" onclick="installEngine('blender')">+ Portable Blender</button>
+          </div>
+        </div>
+        <div class="engines-row" id="enginesRow">
+          <div class="empty">Scanning engines...</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Latest Rendered Frame Preview</h2>
+          <span class="node-meta" id="previewLabel">--</span>
+        </div>
+        <div class="preview-box" id="previewBox">No frame preview yet</div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Live Cluster Event Log</h2>
+        </div>
+        <div class="log-box" id="logBox"></div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+function fmtBytes(b) {
+  if (!b) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0; let v = b;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return v.toFixed(i === 0 ? 0 : 1) + " " + units[i];
+}
+
+function renderState(s) {
+  $("clusterIdPill").textContent = "cluster: " + (s.cluster_id || "--").slice(0, 12);
+  $("clusterSubtitle").textContent = (s.host_name || "Holy Render") + " • TCP :" + (s.tcp_port || 47920) + " • UDP :" + (s.discovery_port || 47919);
+
+  const nodes = s.nodes || [];
+  const totalScore = nodes.reduce((a, n) => a + (n.compute_score || 0), 0);
+  $("statPower").textContent = totalScore + " pts";
+  $("statNodes").textContent = nodes.length + " active node" + (nodes.length === 1 ? "" : "s");
+  $("statCache").textContent = fmtBytes(s.cas_bytes || 0);
+  $("statEndpoints").textContent = (s.lan_addresses || []).slice(0, 2).join(", ") || "LAN ready";
+
+  if (s.active_job) {
+    const j = s.active_job;
+    const pct = j.total_tasks > 0 ? Math.round((j.completed_tasks / j.total_tasks) * 100) : 0;
+    $("statProgress").textContent = pct + "%";
+    $("statJobName").textContent = j.engine + " • " + j.label;
+    $("statTasks").textContent = j.completed_tasks + " / " + j.total_tasks;
+    $("statRescues").textContent = (j.straggler_rescues || 0) + " straggler rescues";
+
+    const map = $("tileMap");
+    map.innerHTML = "";
+    (j.tasks || []).forEach(t => {
+      const div = document.createElement("div");
+      const isHost = (t.worker_role || "host") === "host";
+      let cls = "tile";
+      if (t.status === "running") cls += isHost ? " running-host" : " running-local";
+      else if (t.status === "done") cls += isHost ? " done-host" : " done-local";
+      else if (t.status === "failed") cls += " failed";
+      div.className = cls;
+      div.textContent = t.label;
+      div.title = `${t.label} • ${t.status} • ${t.worker_name || "unassigned"}`;
+      map.appendChild(div);
+    });
+  } else {
+    $("statProgress").textContent = "IDLE";
+    $("statJobName").textContent = "Waiting for render job";
+    $("statTasks").textContent = (s.total_tasks_served || 0) + " served";
+    $("statRescues").textContent = "Ready for instant LAN jobs";
+  }
+
+  const nl = $("nodesList");
+  nl.innerHTML = "";
+  if (nodes.length === 0) {
+    nl.innerHTML = '<div class="empty">No nodes reported yet.</div>';
+  } else {
+    nodes.forEach(n => {
+      const gpuText = (n.gpus && n.gpus.length) ? n.gpus.map(g => g.name).join(", ") : "CPU only";
+      const el = document.createElement("div");
+      el.className = "node";
+      el.innerHTML = `
+        <div class="node-top">
+          <div class="node-name">
+            <span>${escapeHtml(n.hostname)}</span>
+            <span class="badge ${n.role === "host" ? "badge-host" : "badge-client"}">${escapeHtml(n.role.toUpperCase())}</span>
+            <span class="badge badge-ok">${n.compute_score} pts</span>
+          </div>
+          <div class="node-meta">${escapeHtml(n.address || "local")} • ${n.logical_cores}T • ${(n.total_ram_mb / 1024).toFixed(1)} GB RAM</div>
+        </div>
+        <div class="node-meta">GPU: ${escapeHtml(gpuText)} • Backends: ${(n.gpu_backends || ["CPU"]).join(", ")}</div>
+        <div class="bars">
+          <div class="bar-wrap">
+            <span>CPU ${(n.cpu_usage_pct || 0).toFixed(0)}%</span>
+            <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, n.cpu_usage_pct || 0)}%"></div></div>
+          </div>
+          <div class="bar-wrap">
+            <span>RAM ${(n.ram_usage_pct || 0).toFixed(0)}%</span>
+            <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, n.ram_usage_pct || 0)}%"></div></div>
+          </div>
+        </div>`;
+      nl.appendChild(el);
+    });
+  }
+
+  const er = $("enginesRow");
+  er.innerHTML = "";
+  const engs = s.engines || [];
+  if (engs.length === 0) {
+    er.innerHTML = '<div class="empty">No local Blender/FFmpeg detected yet — click above or Holy Render will auto-install on first job.</div>';
+  } else {
+    engs.forEach(e => {
+      const chip = document.createElement("div");
+      chip.className = "engine-chip";
+      chip.innerHTML = `<span class="dot live"></span><strong>${escapeHtml(e.kind)}</strong><span>${escapeHtml(e.version || "detected")}</span>`;
+      chip.title = e.executable || "";
+      er.appendChild(chip);
+    });
+  }
+
+  if (s.latest_preview_b64) {
+    $("previewBox").innerHTML = `<img src="data:image/png;base64,${s.latest_preview_b64}" alt="Latest rendered frame" />`;
+    $("previewLabel").textContent = s.latest_preview_label || "Updated";
+  }
+
+  const lb = $("logBox");
+  const logs = s.logs || [];
+  lb.innerHTML = logs.map(l => `<div class="log-line"><span class="ts">${escapeHtml(l.ts)}</span>${escapeHtml(l.message)}</div>`).join("");
+  lb.scrollTop = lb.scrollHeight;
+}
+
+function escapeHtml(str) {
+  return String(str || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
+}
+
+async function installEngine(kind) {
+  if (!confirm(`Download and install portable ${kind} into Holy Render cache?`)) return;
+  try {
+    const res = await fetch("/api/engines/install", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ engine: kind })
+    });
+    const data = await res.json();
+    alert(data.ok ? `Installed ${kind}: ${data.path}` : `Error: ${data.error}`);
+  } catch (e) {
+    alert("Install request failed: " + e);
+  }
+}
+
+async function fetchInitial() {
+  try {
+    const r = await fetch("/api/status");
+    if (r.ok) renderState(await r.json());
+  } catch {}
+}
+
+function connectWs() {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  ws.onopen = () => {
+    $("wsDot").className = "dot live";
+    $("wsLabel").textContent = "Live Telemetry";
+  };
+  ws.onmessage = (ev) => {
+    try { renderState(JSON.parse(ev.data)); } catch {}
+  };
+  ws.onclose = () => {
+    $("wsDot").className = "dot err";
+    $("wsLabel").textContent = "Reconnecting...";
+    setTimeout(connectWs, 1500);
+  };
+}
+
+fetchInitial();
+connectWs();
+</script>
+</body>
+</html>

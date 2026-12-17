@@ -1,0 +1,23 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+*.pdb
+
+# Sensitive cluster pairing configs & exported kits (NEVER commit secrets!)
+holy-render.cluster.json
+host.json
+*.cluster.json
+holy-render-agent-kit*.zip
+*.holy-render.bak
+
+# Local test/render outputs
+/renders/
+/out/
+/tmp/
+*.log
+
+# OS / IDE junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

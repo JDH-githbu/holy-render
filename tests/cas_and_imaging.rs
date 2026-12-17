@@ -1,0 +1,301 @@
+use std::fs;
+use std::path::PathBuf;
+
+use exr::prelude as exr_p;
+use holy_render::cas::{
+    build_manifest_for_input, compress_bytes_zstd, sanitize_relative_path, CasStore,
+    StreamingBlobReceiver,
+};
+use holy_render::cli::normalize_cli_args;
+use holy_render::engines::blender::{
+    compute_sample_chunks, compute_tile_grid, merge_sample_exrs, stitch_tiles, tonemap_exr_to_png,
+};
+use holy_render::engines::parse_frame_spec;
+use image::{Rgba, RgbaImage};
+
+#[test]
+fn cas_dedup_streaming_integrity_hardlinks_and_lru_eviction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cas_root = tmp.path().join("cas");
+    let store = CasStore::new(cas_root, 2000).unwrap();
+
+    // 1. Streaming zstd upload & BLAKE3 verification
+    let payload_a = vec![42u8; 1500];
+    let hash_a = blake3::hash(&payload_a).to_hex().to_string();
+    let zstd_a = compress_bytes_zstd(&payload_a).unwrap();
+
+    let mut rec = StreamingBlobReceiver::start(store.clone(), hash_a.clone()).unwrap();
+    // Feed in 2 split chunks to test true streaming decompression
+    let mid = zstd_a.len() / 2;
+    rec.write_zstd_chunk(&zstd_a[..mid]).unwrap();
+    rec.write_zstd_chunk(&zstd_a[mid..]).unwrap();
+    let raw_len = rec.finish().unwrap();
+    assert_eq!(raw_len, 1500);
+    assert!(store.has_blob(&hash_a));
+    assert!(store.missing_hashes(&[hash_a.clone()]).is_empty());
+
+    // 2. Corrupted stream MUST fail integrity check and NOT enter CAS
+    let wrong_hash = "f".repeat(64);
+    let mut bad_rec = StreamingBlobReceiver::start(store.clone(), wrong_hash.clone()).unwrap();
+    bad_rec.write_zstd_chunk(&zstd_a).unwrap();
+    assert!(bad_rec.finish().is_err());
+    assert!(!store.has_blob(&wrong_hash));
+
+    // 3. Hardlink materialization into workspace
+    let proj_dir = tmp.path().join("proj");
+    fs::create_dir_all(proj_dir.join("textures")).unwrap();
+    fs::write(proj_dir.join("scene.blend"), &payload_a).unwrap();
+    fs::write(proj_dir.join("textures").join("albedo.png"), b"texture-data").unwrap();
+
+    let (manifest, hash_map, entry_rel) =
+        build_manifest_for_input(&proj_dir.join("scene.blend"), Some(&proj_dir)).unwrap();
+    assert_eq!(entry_rel, "scene.blend");
+    assert_eq!(manifest.len(), 2);
+
+    // Put missing texture blob into store
+    for m in &manifest {
+        if !store.has_blob(&m.blake3) {
+            store.put_file(&hash_map[&m.blake3]).unwrap();
+        }
+    }
+
+    let ws_dir = tmp.path().join("materialized_ws");
+    store.materialize_manifest(&manifest, &ws_dir).unwrap();
+    assert_eq!(fs::read(ws_dir.join("scene.blend")).unwrap(), payload_a);
+    assert_eq!(
+        fs::read(ws_dir.join("textures").join("albedo.png")).unwrap(),
+        b"texture-data"
+    );
+
+    // 4. LRU eviction keeps store <= 2000 bytes after inserting another 1500-byte blob
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let payload_b = vec![99u8; 1500];
+    let hash_b = store.put_bytes(&payload_b, None).unwrap();
+    let freed = store.enforce_lru_limit().unwrap();
+    assert!(freed > 0, "LRU should have evicted older blobs");
+    assert!(store.total_bytes() <= 2000);
+    assert!(store.has_blob(&hash_b));
+}
+
+#[test]
+fn cas_rejects_path_traversal_attacks() {
+    assert!(sanitize_relative_path("textures/wood.png").is_ok());
+    assert!(sanitize_relative_path("scene.blend").is_ok());
+    assert!(sanitize_relative_path("../evil.txt").is_err());
+    assert!(sanitize_relative_path("a/../../escape.txt").is_err());
+    assert!(sanitize_relative_path("/etc/passwd").is_err());
+    assert!(sanitize_relative_path("").is_err());
+    if cfg!(windows) {
+        assert!(sanitize_relative_path(r"C:\Windows\System32\cmd.exe").is_err());
+    }
+}
+
+#[test]
+fn blender_tile_grid_and_stitching_are_pixel_exact() {
+    let width = 320u32;
+    let height = 180u32;
+    let tiles = compute_tile_grid(width, height, 4, 3);
+    assert_eq!(tiles.len(), 12);
+
+    // Verify Blender bottom-to-top Y mapping: top row (row=0) has max_y == 1.0, bottom row (row=2) has min_y == 0.0
+    assert!((tiles[0].max_y - 1.0).abs() < 1e-6);
+    assert!((tiles[0].min_x - 0.0).abs() < 1e-6);
+    assert!((tiles[11].min_y - 0.0).abs() < 1e-6);
+    assert!((tiles[11].max_x - 1.0).abs() < 1e-6);
+
+    // Build a deterministic high-frequency synthetic reference image
+    let mut reference = RgbaImage::new(width, height);
+    for y in 0..height {
+        for x in 0..width {
+            let r = ((x * 7 + y * 3) % 256) as u8;
+            let g = ((x * 2 + y * 11) % 256) as u8;
+            let b = (((x ^ y) * 5) % 256) as u8;
+            let a = 200 + ((x + y) % 56) as u8;
+            reference.put_pixel(x, y, Rgba([r, g, b, a]));
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut tile_files: Vec<(_, PathBuf)> = Vec::new();
+    for spec in &tiles {
+        let mut tile_img = RgbaImage::new(spec.px_w, spec.px_h);
+        for dy in 0..spec.px_h {
+            for dx in 0..spec.px_w {
+                let px = *reference.get_pixel(spec.px_x + dx, spec.px_y + dy);
+                tile_img.put_pixel(dx, dy, px);
+            }
+        }
+        let p = tmp.path().join(format!("tile_{:02}.png", spec.tile_index));
+        tile_img.save(&p).unwrap();
+        tile_files.push((spec.clone(), p));
+    }
+
+    // Shuffle order deliberately to verify coordinate-based compositing doesn't rely on order
+    tile_files.reverse();
+
+    let stitched_path = tmp.path().join("stitched.png");
+    stitch_tiles(width, height, &tile_files, &stitched_path).unwrap();
+
+    let stitched = image::open(&stitched_path).unwrap().to_rgba8();
+    assert_eq!(stitched.dimensions(), (width, height));
+
+    let mut diff_pixels = 0usize;
+    for y in 0..height {
+        for x in 0..width {
+            if stitched.get_pixel(x, y) != reference.get_pixel(x, y) {
+                diff_pixels += 1;
+            }
+        }
+    }
+    assert_eq!(diff_pixels, 0, "Stitched image must match reference with 0 pixel differences");
+}
+
+#[test]
+fn blender_cycles_32bit_exr_weighted_sample_averaging_is_mathematically_exact() {
+    let chunks = compute_sample_chunks(100, 6, 42);
+    assert_eq!(chunks.len(), 6);
+    let total_s: u32 = chunks.iter().map(|c| c.samples).sum();
+    assert_eq!(total_s, 100);
+    // Seeds must all be unique
+    let unique_seeds: std::collections::HashSet<u32> = chunks.iter().map(|c| c.seed).collect();
+    assert_eq!(unique_seeds.len(), 6);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let w = 16usize;
+    let h = 12usize;
+
+    let exr1 = tmp.path().join("c1.exr");
+    let exr2 = tmp.path().join("c2.exr");
+    let exr3 = tmp.path().join("c3.exr");
+
+    // Weighted average for samples (16, 32, 48) -> total 96:
+    // R: (16*1.0 + 32*4.0 + 48*7.0)/96 = 480/96 = 5.0
+    // G: (16*0.2 + 32*0.5 + 48*0.8)/96 = 57.6/96 = 0.6
+    // B: (16*0.0 + 32*1.5 + 48*2.5)/96 = 168/96 = 1.75
+    exr_p::write_rgba_file(&exr1, w, h, |_, _| (1.0f32, 0.2f32, 0.0f32, 1.0f32)).unwrap();
+    exr_p::write_rgba_file(&exr2, w, h, |_, _| (4.0f32, 0.5f32, 1.5f32, 1.0f32)).unwrap();
+    exr_p::write_rgba_file(&exr3, w, h, |_, _| (7.0f32, 0.8f32, 2.5f32, 1.0f32)).unwrap();
+
+    let merged = tmp.path().join("merged.exr");
+    let (mw, mh) = merge_sample_exrs(&[(16, exr1), (32, exr2), (48, exr3)], &merged).unwrap();
+    assert_eq!((mw, mh), (w, h));
+
+    let read_back = exr_p::read_first_rgba_layer_from_file(
+        &merged,
+        |res, _| vec![[0.0f32; 4]; res.width() * res.height()],
+        move |buf, pos, (r, g, b, a): (f32, f32, f32, f32)| {
+            buf[pos.y() * w + pos.x()] = [r, g, b, a];
+        },
+    )
+    .unwrap();
+
+    for px in &read_back.layer_data.channel_data.pixels {
+        assert!((px[0] - 5.0).abs() < 1e-4, "R mismatch: {}", px[0]);
+        assert!((px[1] - 0.6).abs() < 1e-4, "G mismatch: {}", px[1]);
+        assert!((px[2] - 1.75).abs() < 1e-4, "B mismatch: {}", px[2]);
+        assert!((px[3] - 1.0).abs() < 1e-4, "A mismatch: {}", px[3]);
+    }
+
+    // Verify pure-Rust ACES tonemap fallback produces valid non-black PNG
+    let png_out = tmp.path().join("tonemapped.png");
+    tonemap_exr_to_png(&merged, &png_out).unwrap();
+    let img = image::open(&png_out).unwrap().to_rgba8();
+    assert_eq!(img.dimensions(), (w as u32, h as u32));
+    let p0 = img.get_pixel(0, 0);
+    assert!(p0[0] > 200 && p0[1] > 100 && p0[3] == 255);
+}
+
+#[test]
+fn frame_spec_and_legacy_cli_arg_normalization() {
+    assert_eq!(parse_frame_spec("42").unwrap(), vec![42]);
+    assert_eq!(parse_frame_spec("1-5").unwrap(), vec![1, 2, 3, 4, 5]);
+    assert_eq!(parse_frame_spec("1-10:2").unwrap(), vec![1, 3, 5, 7, 9]);
+    assert_eq!(
+        parse_frame_spec("1-3,10,20-22").unwrap(),
+        vec![1, 2, 3, 10, 20, 21, 22]
+    );
+    assert!(parse_frame_spec("10-5").is_err());
+    assert!(parse_frame_spec("1-10:0").is_err());
+
+    // Exact user prompt example (including typo `--conect`!)
+    let args = vec![
+        "holy-render.exe",
+        "--conect",
+        "--start",
+        "render",
+        "--path",
+        "scene.blend",
+        "--frames",
+        "1-100",
+        "--json",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let norm = normalize_cli_args(args);
+    assert_eq!(
+        norm,
+        vec![
+            "holy-render.exe",
+            "render",
+            "--path",
+            "scene.blend",
+            "--frames",
+            "1-100",
+            "--json"
+        ]
+    );
+
+    // `--connect` alone -> `connect --verify`
+    let args2: Vec<String> = vec!["holy-render.exe", "--connect", "--json"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        normalize_cli_args(args2),
+        vec!["holy-render.exe", "connect", "--verify", "--json"]
+    );
+}
+
+#[test]
+fn ffmpeg_segment_planning_and_custom_presets_work_accurately() {
+    use holy_render::engines::custom::{preset_command_template, render_command_template};
+    use holy_render::engines::ffmpeg::plan_video_segments;
+    use std::path::Path;
+
+    let segs = plan_video_segments(60.0, 6);
+    assert_eq!(segs.len(), 6);
+    let sum_dur: f64 = segs.iter().map(|(_, _, d)| *d).sum();
+    assert!((sum_dur - 60.0).abs() < 1e-6);
+    assert!((segs[0].1 - 0.0).abs() < 1e-6);
+    assert!((segs[5].1 - 50.0).abs() < 1e-6);
+
+    // Very short video should not be over-split below 4s/segment
+    let short_segs = plan_video_segments(5.0, 8);
+    assert_eq!(short_segs.len(), 1);
+
+    for preset in ["after-effects", "cinema4d", "maya", "houdini", "hyperframes"] {
+        let tmpl = preset_command_template(preset).expect("known preset must resolve");
+        let rendered = render_command_template(
+            tmpl,
+            Path::new("proj.aep"),
+            Path::new("out_0001.png"),
+            Path::new("out"),
+            10,
+            20,
+        );
+        assert!(rendered.contains("proj.aep"));
+        assert!(rendered.contains("10"));
+        assert!(rendered.contains("20"));
+    }
+
+    use holy_render::config::strip_verbatim_prefix;
+    assert_eq!(
+        strip_verbatim_prefix(Path::new(r"\\?\E:\holy-render\holy-render.exe")),
+        Path::new(r"E:\holy-render\holy-render.exe")
+    );
+    assert_eq!(
+        strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\file.blend")),
+        Path::new(r"\\server\share\file.blend")
+    );
+}
