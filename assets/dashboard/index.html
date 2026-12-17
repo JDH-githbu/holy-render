@@ -166,7 +166,7 @@
     </div>
     <div class="header-actions">
       <div class="pill"><span class="dot" id="wsDot"></span><span id="wsLabel">Connecting...</span></div>
-      <a class="btn btn-primary" href="/api/export-kit" download="holy-render-agent-kit.zip">Download Agent Kit (.zip)</a>
+      <a class="btn btn-primary" id="downloadKitBtn" href="/api/export-kit?token=__HOLY_DASHBOARD_TOKEN__" download="holy-render-agent-kit.zip">Download Agent Kit (.zip)</a>
     </div>
   </header>
 
@@ -253,7 +253,9 @@
 </div>
 
 <script>
+const HOLY_TOKEN = "__HOLY_DASHBOARD_TOKEN__";
 const $ = (id) => document.getElementById(id);
+let lastPreviewVersion = 0;
 
 function fmtBytes(b) {
   if (!b) return "0 B";
@@ -321,7 +323,7 @@ function renderState(s) {
           </div>
           <div class="node-meta">${escapeHtml(n.address || "local")} • ${n.logical_cores}T • ${(n.total_ram_mb / 1024).toFixed(1)} GB RAM</div>
         </div>
-        <div class="node-meta">GPU: ${escapeHtml(gpuText)} • Backends: ${(n.gpu_backends || ["CPU"]).join(", ")}</div>
+        <div class="node-meta">GPU: ${escapeHtml(gpuText)} • Backends: ${(n.gpu_backends || ["CPU"]).map(escapeHtml).join(", ")}</div>
         <div class="bars">
           <div class="bar-wrap">
             <span>CPU ${(n.cpu_usage_pct || 0).toFixed(0)}%</span>
@@ -351,8 +353,9 @@ function renderState(s) {
     });
   }
 
-  if (s.latest_preview_b64) {
-    $("previewBox").innerHTML = `<img src="data:image/png;base64,${s.latest_preview_b64}" alt="Latest rendered frame" />`;
+  if (s.latest_preview_version && s.latest_preview_version !== lastPreviewVersion) {
+    lastPreviewVersion = s.latest_preview_version;
+    $("previewBox").innerHTML = `<img src="/api/preview?v=${encodeURIComponent(s.latest_preview_version)}" alt="Latest rendered frame" />`;
     $("previewLabel").textContent = s.latest_preview_label || "Updated";
   }
 
@@ -371,7 +374,10 @@ async function installEngine(kind) {
   try {
     const res = await fetch("/api/engines/install", {
       method: "POST",
-      headers: {"Content-Type": "application/json"},
+      headers: {
+        "Content-Type": "application/json",
+        "X-Holy-Token": HOLY_TOKEN
+      },
       body: JSON.stringify({ engine: kind })
     });
     const data = await res.json();

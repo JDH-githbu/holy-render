@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use uuid::Uuid;
 
-use crate::cas::{build_manifest_for_input, decompress_bytes_zstd, BLOB_STREAM_CHUNK_SIZE};
+use crate::cas::{
+    build_manifest_for_input, hash_file, sanitize_filename, StreamingArtifactReceiver,
+    BLOB_STREAM_CHUNK_SIZE,
+};
 use crate::config::ClusterConfig;
 use crate::discovery::{discover_and_connect_hosts, AuthenticatedHostConn, DiscoveredHost};
 use crate::engines::blender::{
@@ -19,13 +22,17 @@ use crate::engines::blender::{
     pack_blend_staged, probe_blend, stitch_tiles, BlendProbe,
 };
 use crate::engines::custom::preset_command_template;
-use crate::engines::ffmpeg::{assemble_image_sequence, concat_segments, plan_video_segments, probe_video};
+use crate::engines::ffmpeg::{
+    assemble_image_sequence, concat_segments, plan_video_segments, probe_video, VideoProbe,
+};
 use crate::engines::provision::{detect_all_engines, ensure_engine, find_best_engine};
-use crate::engines::{detect_engine_kind, execute_task_locally, parse_frame_spec, LocalMode, SplitMode};
+use crate::engines::{
+    detect_engine_kind, execute_task_locally, parse_frame_spec, LocalMode, SplitMode,
+};
 use crate::hardware::NodeHardware;
 use crate::protocol::{
-    EngineInstall, EngineKind, ManifestEntry, SampleChunkSpec, TaskArtifact, TaskDispatch,
-    TaskPayload, TileSpec, WireMsg,
+    EngineInstall, EngineKind, ManifestEntry, SampleChunkSpec, TaskDispatch, TaskPayload,
+    TileSpec, WireMsg,
 };
 use crate::scheduler::{
     run_collaborative_schedule, SchedulerConfig, SchedulerEvent, TaskExecutor, WorkerDescriptor,
@@ -71,6 +78,7 @@ pub struct RenderSummary {
     pub retries: usize,
     pub cas_total_bytes: u64,
     pub cas_uploaded_bytes: u64,
+    pub cas_wire_bytes: u64,
     pub cas_saved_bytes: u64,
     pub workers: Vec<WorkerContribution>,
     pub output_files: Vec<String>,
@@ -97,6 +105,18 @@ pub struct ConnectReport {
     pub elapsed_ms: u64,
 }
 
+pub fn is_video_file_path(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            matches!(
+                ext.to_lowercase().as_str(),
+                "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" | "ts" | "mxf"
+            )
+        })
+        .unwrap_or(false)
+}
+
 /// Discover and verify LAN connection to all paired Host PCs in the cluster.
 pub async fn verify_cluster_connection(
     config_path: Option<&Path>,
@@ -105,8 +125,8 @@ pub async fn verify_cluster_connection(
 ) -> Result<ConnectReport> {
     let t0 = Instant::now();
     let (mut cluster, cfg_src) = ClusterConfig::discover_and_load(config_path)?;
-    let local_hw = NodeHardware::probe();
-    let local_engines = detect_all_engines();
+    let local_hw = tokio::task::spawn_blocking(NodeHardware::probe).await?;
+    let local_engines = tokio::task::spawn_blocking(detect_all_engines).await?;
     let client_id = format!("client-{}", Uuid::new_v4());
 
     let conns = discover_and_connect_hosts(
@@ -135,6 +155,14 @@ pub async fn verify_cluster_connection(
     })
 }
 
+struct PendingRemoteTask {
+    dest_dir: PathBuf,
+    tx: oneshot::Sender<Result<(String, Vec<PathBuf>)>>,
+    receivers: HashMap<String, Arc<StdMutex<Option<StreamingArtifactReceiver>>>>,
+    finished_files: HashMap<String, PathBuf>,
+    stream_error: Option<String>,
+}
+
 /// Multiplexed actor managing a single authenticated TCP connection to a remote Host PC.
 struct RemoteHostSession {
     host: DiscoveredHost,
@@ -142,8 +170,9 @@ struct RemoteHostSession {
     pending_check: Arc<Mutex<Option<oneshot::Sender<Vec<String>>>>>,
     pending_blob: Arc<Mutex<HashMap<String, oneshot::Sender<Result<()>>>>>,
     pending_engine: Arc<Mutex<Option<oneshot::Sender<Result<EngineInstall>>>>>,
-    pending_probe: Arc<Mutex<Option<oneshot::Sender<Result<String>>>>>,
-    pending_tasks: Arc<Mutex<HashMap<(String, u64), oneshot::Sender<Result<(String, Vec<TaskArtifact>)>>>>>,
+    pending_probe_blend: Arc<Mutex<Option<oneshot::Sender<Result<String>>>>>,
+    pending_probe_video: Arc<Mutex<Option<oneshot::Sender<Result<String>>>>>,
+    pending_tasks: Arc<Mutex<HashMap<(String, u64), PendingRemoteTask>>>,
 }
 
 impl RemoteHostSession {
@@ -155,11 +184,12 @@ impl RemoteHostSession {
             Arc::new(Mutex::new(HashMap::new()));
         let pending_engine: Arc<Mutex<Option<oneshot::Sender<Result<EngineInstall>>>>> =
             Arc::new(Mutex::new(None));
-        let pending_probe: Arc<Mutex<Option<oneshot::Sender<Result<String>>>>> =
+        let pending_probe_blend: Arc<Mutex<Option<oneshot::Sender<Result<String>>>>> =
             Arc::new(Mutex::new(None));
-        let pending_tasks: Arc<
-            Mutex<HashMap<(String, u64), oneshot::Sender<Result<(String, Vec<TaskArtifact>)>>>>,
-        > = Arc::new(Mutex::new(HashMap::new()));
+        let pending_probe_video: Arc<Mutex<Option<oneshot::Sender<Result<String>>>>> =
+            Arc::new(Mutex::new(None));
+        let pending_tasks: Arc<Mutex<HashMap<(String, u64), PendingRemoteTask>>> =
+            Arc::new(Mutex::new(HashMap::new()));
 
         let mut writer = conn.writer;
         tokio::spawn(async move {
@@ -174,15 +204,15 @@ impl RemoteHostSession {
         let pc = Arc::clone(&pending_check);
         let pb = Arc::clone(&pending_blob);
         let pe = Arc::clone(&pending_engine);
-        let pp = Arc::clone(&pending_probe);
+        let ppb = Arc::clone(&pending_probe_blend);
+        let ppv = Arc::clone(&pending_probe_video);
         let pt = Arc::clone(&pending_tasks);
 
         tokio::spawn(async move {
             loop {
                 let Ok(msg) = reader.recv_msg::<WireMsg>().await else {
-                    // Fail all pending operations cleanly on disconnect so scheduler triggers failover!
-                    for (_, sender) in pt.lock().await.drain() {
-                        let _ = sender.send(Err(anyhow::anyhow!("Remote host disconnected")));
+                    for (_, task) in pt.lock().await.drain() {
+                        let _ = task.tx.send(Err(anyhow::anyhow!("Remote host disconnected")));
                     }
                     for (_, sender) in pb.lock().await.drain() {
                         let _ = sender.send(Err(anyhow::anyhow!("Remote host disconnected")));
@@ -190,7 +220,10 @@ impl RemoteHostSession {
                     if let Some(s) = pe.lock().await.take() {
                         let _ = s.send(Err(anyhow::anyhow!("Remote host disconnected")));
                     }
-                    if let Some(s) = pp.lock().await.take() {
+                    if let Some(s) = ppb.lock().await.take() {
+                        let _ = s.send(Err(anyhow::anyhow!("Remote host disconnected")));
+                    }
+                    if let Some(s) = ppv.lock().await.take() {
                         let _ = s.send(Err(anyhow::anyhow!("Remote host disconnected")));
                     }
                     break;
@@ -207,16 +240,21 @@ impl RemoteHostSession {
                             let _ = s.send(if ok {
                                 Ok(())
                             } else {
-                                Err(anyhow::anyhow!(error.unwrap_or_else(|| "Blob upload failed".into())))
+                                Err(anyhow::anyhow!(
+                                    error.unwrap_or_else(|| "Blob upload failed".into())
+                                ))
                             });
                         }
                     }
                     WireMsg::EnsureEngineResult { ok, install, error } => {
                         if let Some(s) = pe.lock().await.take() {
                             let _ = s.send(if ok {
-                                install.ok_or_else(|| anyhow::anyhow!("Missing engine install info"))
+                                install
+                                    .ok_or_else(|| anyhow::anyhow!("Missing engine install info"))
                             } else {
-                                Err(anyhow::anyhow!(error.unwrap_or_else(|| "EnsureEngine failed".into())))
+                                Err(anyhow::anyhow!(
+                                    error.unwrap_or_else(|| "EnsureEngine failed".into())
+                                ))
                             });
                         }
                     }
@@ -225,23 +263,175 @@ impl RemoteHostSession {
                         probe_json,
                         error,
                     } => {
-                        if let Some(s) = pp.lock().await.take() {
+                        if let Some(s) = ppb.lock().await.take() {
                             let _ = s.send(if ok {
-                                probe_json.ok_or_else(|| anyhow::anyhow!("Empty probe JSON"))
+                                probe_json.ok_or_else(|| anyhow::anyhow!("Empty blend probe JSON"))
                             } else {
-                                Err(anyhow::anyhow!(error.unwrap_or_else(|| "ProbeBlend failed".into())))
+                                Err(anyhow::anyhow!(
+                                    error.unwrap_or_else(|| "ProbeBlend failed".into())
+                                ))
                             });
+                        }
+                    }
+                    WireMsg::ProbeVideoResult {
+                        ok,
+                        probe_json,
+                        error,
+                    } => {
+                        if let Some(s) = ppv.lock().await.take() {
+                            let _ = s.send(if ok {
+                                probe_json.ok_or_else(|| anyhow::anyhow!("Empty video probe JSON"))
+                            } else {
+                                Err(anyhow::anyhow!(
+                                    error.unwrap_or_else(|| "ProbeVideo failed".into())
+                                ))
+                            });
+                        }
+                    }
+                    WireMsg::ArtifactStart {
+                        task_id,
+                        attempt_id,
+                        filename,
+                        raw_size,
+                        blake3,
+                        ..
+                    } => {
+                        let dest_opt = pt
+                            .lock()
+                            .await
+                            .get(&(task_id.clone(), attempt_id))
+                            .map(|t| t.dest_dir.clone());
+                        let Some(dest_dir) = dest_opt else {
+                            continue;
+                        };
+                        let fname_c = filename.clone();
+                        let started = tokio::task::spawn_blocking(move || {
+                            let safe = sanitize_filename(&fname_c)?;
+                            let rec =
+                                StreamingArtifactReceiver::start(&dest_dir, &safe, blake3, raw_size)?;
+                            Ok::<_, anyhow::Error>((safe, rec))
+                        })
+                        .await;
+
+                        let mut guard = pt.lock().await;
+                        if let Some(task) = guard.get_mut(&(task_id, attempt_id)) {
+                            match started {
+                                Ok(Ok((safe, rec))) => {
+                                    task.receivers
+                                        .insert(safe, Arc::new(StdMutex::new(Some(rec))));
+                                }
+                                Ok(Err(e)) => {
+                                    task.stream_error = Some(e.to_string());
+                                }
+                                Err(e) => {
+                                    task.stream_error = Some(e.to_string());
+                                }
+                            }
+                        }
+                    }
+                    WireMsg::ArtifactChunk {
+                        task_id,
+                        attempt_id,
+                        filename,
+                        zstd_chunk,
+                        is_last,
+                        ..
+                    } => {
+                        let safe_name = match sanitize_filename(&filename) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                if let Some(task) =
+                                    pt.lock().await.get_mut(&(task_id, attempt_id))
+                                {
+                                    task.stream_error = Some(e.to_string());
+                                }
+                                continue;
+                            }
+                        };
+                        let rec_opt = {
+                            let mut guard = pt.lock().await;
+                            guard.get_mut(&(task_id.clone(), attempt_id)).and_then(|t| {
+                                if is_last {
+                                    t.receivers.remove(&safe_name)
+                                } else {
+                                    t.receivers.get(&safe_name).cloned()
+                                }
+                            })
+                        };
+                        let Some(rec_arc) = rec_opt else {
+                            continue;
+                        };
+
+                        let write_res =
+                            tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>> {
+                                let mut g = rec_arc.lock().expect("artifact receiver poisoned");
+                                if let Some(ref mut rec) = *g {
+                                    rec.write_zstd_chunk(&zstd_chunk)?;
+                                } else {
+                                    bail!("Artifact receiver already finalized");
+                                }
+                                if is_last {
+                                    if let Some(rec) = g.take() {
+                                        return Ok(Some(rec.finish()?));
+                                    }
+                                }
+                                Ok(None)
+                            })
+                            .await;
+
+                        let mut guard = pt.lock().await;
+                        if let Some(task) = guard.get_mut(&(task_id, attempt_id)) {
+                            match write_res {
+                                Ok(Ok(Some(path))) => {
+                                    task.finished_files.insert(safe_name, path);
+                                }
+                                Ok(Ok(None)) => {}
+                                Ok(Err(e)) => {
+                                    task.stream_error = Some(e.to_string());
+                                }
+                                Err(e) => {
+                                    task.stream_error = Some(e.to_string());
+                                }
+                            }
                         }
                     }
                     WireMsg::TaskCompleted {
                         task_id,
                         attempt_id,
                         device_used,
-                        artifacts,
+                        artifact_filenames,
                         ..
                     } => {
-                        if let Some(s) = pt.lock().await.remove(&(task_id, attempt_id)) {
-                            let _ = s.send(Ok((device_used, artifacts)));
+                        if let Some(task) = pt.lock().await.remove(&(task_id, attempt_id)) {
+                            if let Some(err) = task.stream_error {
+                                let _ = task.tx.send(Err(anyhow::anyhow!(err)));
+                            } else {
+                                let mut paths = Vec::with_capacity(artifact_filenames.len());
+                                let mut missing_err = None;
+                                for raw_name in artifact_filenames {
+                                    match sanitize_filename(&raw_name) {
+                                        Ok(safe) => {
+                                            if let Some(p) = task.finished_files.get(&safe) {
+                                                paths.push(p.clone());
+                                            } else {
+                                                missing_err = Some(format!(
+                                                    "Artifact '{safe}' declared in TaskCompleted was not received"
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            missing_err = Some(e.to_string());
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(err) = missing_err {
+                                    let _ = task.tx.send(Err(anyhow::anyhow!(err)));
+                                } else {
+                                    let _ = task.tx.send(Ok((device_used, paths)));
+                                }
+                            }
                         }
                     }
                     WireMsg::TaskFailed {
@@ -250,8 +440,8 @@ impl RemoteHostSession {
                         error,
                         ..
                     } => {
-                        if let Some(s) = pt.lock().await.remove(&(task_id, attempt_id)) {
-                            let _ = s.send(Err(anyhow::anyhow!(error)));
+                        if let Some(task) = pt.lock().await.remove(&(task_id, attempt_id)) {
+                            let _ = task.tx.send(Err(anyhow::anyhow!(error)));
                         }
                     }
                     WireMsg::TaskProgress { .. } | WireMsg::Pong { .. } => {}
@@ -266,18 +456,20 @@ impl RemoteHostSession {
             pending_check,
             pending_blob,
             pending_engine,
-            pending_probe,
+            pending_probe_blend,
+            pending_probe_video,
             pending_tasks,
         })
     }
 
+    /// Returns `(total_raw_bytes, uploaded_raw_bytes, uploaded_wire_compressed_bytes)`.
     async fn sync_manifest(
         &self,
         manifest: &[ManifestEntry],
         hash_map: &HashMap<String, PathBuf>,
-    ) -> Result<(u64, u64)> {
+    ) -> Result<(u64, u64, u64)> {
         let hashes: Vec<String> = manifest.iter().map(|m| m.blake3.clone()).collect();
-        let total_bytes: u64 = manifest.iter().map(|m| m.size).sum();
+        let total_raw_bytes: u64 = manifest.iter().map(|m| m.size).sum();
 
         let (tx, rx) = oneshot::channel();
         *self.pending_check.lock().await = Some(tx);
@@ -286,13 +478,16 @@ impl RemoteHostSession {
             .await
             .context("Timeout waiting for CheckBlobs")??;
 
-        let mut uploaded_bytes = 0u64;
+        let mut uploaded_raw_bytes = 0u64;
+        let mut uploaded_wire_bytes = 0u64;
+
         for hash in missing {
             let Some(local_path) = hash_map.get(&hash) else {
                 bail!("Manifest hash {hash} missing from local hash map");
             };
-            let meta = fs::metadata(local_path)?;
+            let meta = tokio::fs::metadata(local_path).await?;
             let raw_size = meta.len();
+            uploaded_raw_bytes += raw_size;
 
             let (ack_tx, ack_rx) = oneshot::channel();
             self.pending_blob.lock().await.insert(hash.clone(), ack_tx);
@@ -304,46 +499,56 @@ impl RemoteHostSession {
                 })
                 .await?;
 
-            // Stream file compressed with zstd in clean chunks
-            let mut file = File::open(local_path)?;
-            let mut buf = vec![0u8; BLOB_STREAM_CHUNK_SIZE];
-            let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3)?;
-            loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    break;
+            // Offload file reading & zstd compression onto a blocking thread pool
+            let (chunk_tx, mut chunk_rx) = mpsc::channel::<Result<(Vec<u8>, bool)>>(4);
+            let path_c = local_path.clone();
+            let stream_task = tokio::task::spawn_blocking(move || {
+                let res: Result<()> = (|| {
+                    let mut file = File::open(&path_c)?;
+                    let mut buf = vec![0u8; BLOB_STREAM_CHUNK_SIZE];
+                    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3)?;
+                    loop {
+                        let n = file.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        encoder.write_all(&buf[..n])?;
+                        let compressed = encoder.get_mut();
+                        if compressed.len() >= BLOB_STREAM_CHUNK_SIZE {
+                            let chunk = std::mem::take(compressed);
+                            if chunk_tx.blocking_send(Ok((chunk, false))).is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    let final_buf = encoder.finish()?;
+                    let _ = chunk_tx.blocking_send(Ok((final_buf, true)));
+                    Ok(())
+                })();
+                if let Err(e) = res {
+                    let _ = chunk_tx.blocking_send(Err(e));
                 }
-                use std::io::Write;
-                encoder.write_all(&buf[..n])?;
-                let compressed = encoder.get_mut();
-                if compressed.len() >= BLOB_STREAM_CHUNK_SIZE {
-                    let chunk = std::mem::take(compressed);
-                    uploaded_bytes += chunk.len() as u64;
-                    self.tx
-                        .send(WireMsg::BlobChunk {
-                            blake3: hash.clone(),
-                            zstd_chunk: chunk,
-                            is_last: false,
-                        })
-                        .await?;
-                }
+            });
+
+            while let Some(item) = chunk_rx.recv().await {
+                let (chunk, is_last) = item?;
+                uploaded_wire_bytes += chunk.len() as u64;
+                self.tx
+                    .send(WireMsg::BlobChunk {
+                        blake3: hash.clone(),
+                        zstd_chunk: chunk,
+                        is_last,
+                    })
+                    .await?;
             }
-            let final_buf = encoder.finish()?;
-            uploaded_bytes += final_buf.len() as u64;
-            self.tx
-                .send(WireMsg::BlobChunk {
-                    blake3: hash.clone(),
-                    zstd_chunk: final_buf,
-                    is_last: true,
-                })
-                .await?;
+            stream_task.await?;
 
             tokio::time::timeout(Duration::from_secs(120), ack_rx)
                 .await
                 .context("Timeout waiting for BlobAck")???;
         }
 
-        Ok((total_bytes, uploaded_bytes))
+        Ok((total_raw_bytes, uploaded_raw_bytes, uploaded_wire_bytes))
     }
 
     async fn ensure_engine(
@@ -361,7 +566,6 @@ impl RemoteHostSession {
                 allow_download,
             })
             .await?;
-        // Downloading portable Blender can take a few minutes
         let wait = if allow_download {
             Duration::from_secs(900)
         } else {
@@ -379,7 +583,7 @@ impl RemoteHostSession {
         manifest: Vec<ManifestEntry>,
     ) -> Result<BlendProbe> {
         let (tx, rx) = oneshot::channel();
-        *self.pending_probe.lock().await = Some(tx);
+        *self.pending_probe_blend.lock().await = Some(tx);
         self.tx
             .send(WireMsg::ProbeBlend {
                 job_id: job_id.to_string(),
@@ -393,14 +597,45 @@ impl RemoteHostSession {
         Ok(serde_json::from_str(&json)?)
     }
 
+    async fn probe_video(
+        &self,
+        job_id: &str,
+        input_rel_path: &str,
+        manifest: Vec<ManifestEntry>,
+    ) -> Result<VideoProbe> {
+        let (tx, rx) = oneshot::channel();
+        *self.pending_probe_video.lock().await = Some(tx);
+        self.tx
+            .send(WireMsg::ProbeVideo {
+                job_id: job_id.to_string(),
+                input_rel_path: input_rel_path.to_string(),
+                manifest,
+            })
+            .await?;
+        let json = tokio::time::timeout(Duration::from_secs(60), rx)
+            .await
+            .context("Timeout waiting for remote ProbeVideo")???;
+        Ok(serde_json::from_str(&json)?)
+    }
+
     async fn run_task(
         &self,
         dispatch: TaskDispatch,
+        dest_dir: PathBuf,
         mut cancel_rx: oneshot::Receiver<()>,
-    ) -> Result<(String, Vec<TaskArtifact>)> {
+    ) -> Result<(String, Vec<PathBuf>)> {
         let key = (dispatch.task_id.clone(), dispatch.attempt_id);
         let (res_tx, mut res_rx) = oneshot::channel();
-        self.pending_tasks.lock().await.insert(key.clone(), res_tx);
+        self.pending_tasks.lock().await.insert(
+            key.clone(),
+            PendingRemoteTask {
+                dest_dir,
+                tx: res_tx,
+                receivers: HashMap::new(),
+                finished_files: HashMap::new(),
+                stream_error: None,
+            },
+        );
         self.tx.send(WireMsg::DispatchTask(dispatch)).await?;
 
         tokio::select! {
@@ -491,29 +726,11 @@ impl TaskExecutor<PlannedTask, Vec<PathBuf>> for CollaborativeExecutor {
             payload: task.payload,
         };
 
-        let (_dev, artifacts) = remote.run_task(dispatch, cancel_rx).await?;
         let attempt_out = self
             .staging_outputs_dir
             .join(format!("remote-{}-{}", task.task_id, attempt_id));
-        fs::create_dir_all(&attempt_out)?;
-
-        let mut written = Vec::new();
-        for art in artifacts {
-            let raw = decompress_bytes_zstd(&art.zstd_bytes)?;
-            let actual_hash = blake3::hash(&raw).to_hex().to_string();
-            if !actual_hash.eq_ignore_ascii_case(&art.blake3) {
-                bail!(
-                    "Artifact integrity mismatch for {}: expected {}, got {}",
-                    art.filename,
-                    art.blake3,
-                    actual_hash
-                );
-            }
-            let dest = attempt_out.join(&art.filename);
-            fs::write(&dest, &raw)?;
-            written.push(dest);
-        }
-        Ok(written)
+        let (_dev, paths) = remote.run_task(dispatch, attempt_out, cancel_rx).await?;
+        Ok(paths)
     }
 }
 
@@ -536,10 +753,10 @@ pub async fn run_distributed_render(
         bail!("Input path does not exist: {}", opts.path.display());
     }
 
-    let local_hw = NodeHardware::probe();
+    let local_hw = tokio::task::spawn_blocking(NodeHardware::probe).await?;
     let client_id = format!("client-{}", Uuid::new_v4());
 
-    // 1. Discover and connect to remote LAN host(s) if cluster config exists
+    // 1. Discover and connect to remote LAN host(s)
     let mut remote_sessions: Vec<Arc<RemoteHostSession>> = Vec::new();
     match ClusterConfig::discover_and_load(config_path) {
         Ok((mut cluster, cfg_src)) => {
@@ -592,23 +809,41 @@ pub async fn run_distributed_render(
     fs::create_dir_all(&staging_workspace)?;
     fs::create_dir_all(&staging_outputs)?;
 
-    let local_engine = match engine_kind {
-        EngineKind::Blender => find_best_engine("blender", None),
-        EngineKind::Ffmpeg => find_best_engine("ffmpeg", None),
-        EngineKind::Custom => None,
+    let local_engine = {
+        let ek = engine_kind.clone();
+        tokio::task::spawn_blocking(move || match ek {
+            EngineKind::Blender => find_best_engine("blender", None),
+            EngineKind::Ffmpeg => find_best_engine("ffmpeg", None),
+            EngineKind::Custom => None,
+        })
+        .await?
     };
 
-    // For Blender: optionally create a packed copy so textures never turn pink on the remote host
-    let effective_input = if engine_kind == EngineKind::Blender && opts.pack_assets {
+    // Probe locally first if Blender exists (so we also discover external textures/VDBs!)
+    let mut blend_probe: Option<BlendProbe> = None;
+    let mut required_engine_version: Option<String> = None;
+
+    let effective_input = if engine_kind == EngineKind::Blender {
         if let Some(ref le) = local_engine {
-            let packed = stage_tmp.path().join(
-                opts.path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("scene.blend"),
-            );
-            if pack_blend_staged(Path::new(&le.executable), &opts.path, &packed).await.is_ok() {
-                packed
+            if let Ok(p) = probe_blend(Path::new(&le.executable), &opts.path).await {
+                required_engine_version = Some(p.blender_version.clone());
+                blend_probe = Some(p);
+            }
+            if opts.pack_assets {
+                let packed = stage_tmp.path().join(
+                    opts.path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("scene.blend"),
+                );
+                if pack_blend_staged(Path::new(&le.executable), &opts.path, &packed)
+                    .await
+                    .is_ok()
+                {
+                    packed
+                } else {
+                    opts.path.clone()
+                }
             } else {
                 opts.path.clone()
             }
@@ -619,25 +854,69 @@ pub async fn run_distributed_render(
         opts.path.clone()
     };
 
-    let (manifest, hash_map, entry_rel_path) =
-        build_manifest_for_input(&effective_input, opts.sync_dir.as_deref())?;
+    let (mut manifest, mut hash_map, entry_rel_path) = {
+        let eff_c = effective_input.clone();
+        let sdir_c = opts.sync_dir.clone();
+        tokio::task::spawn_blocking(move || build_manifest_for_input(&eff_c, sdir_c.as_deref()))
+            .await??
+    };
 
-    // Copy/hardlink manifest files into local_workspace for local worker consistency
-    for entry in &manifest {
-        if let Some(src) = hash_map.get(&entry.blake3) {
-            let dst = staging_workspace.join(&entry.rel_path);
-            if let Some(p) = dst.parent() {
-                fs::create_dir_all(p)?;
-            }
-            if fs::hard_link(src, &dst).is_err() {
-                fs::copy(src, &dst)?;
+    // Automatically include any unpacked external files referenced by `.blend` (e.g. VDBs/caches/textures)
+    if let Some(ref p) = blend_probe {
+        if opts.sync_dir.is_none() && !p.external_files.is_empty() {
+            if let Some(blend_dir) = opts.path.parent() {
+                let blend_dir_c = fs::canonicalize(blend_dir).unwrap_or_else(|_| blend_dir.to_path_buf());
+                for ext_str in &p.external_files {
+                    let ext_path = PathBuf::from(ext_str);
+                    if !ext_path.is_file() {
+                        continue;
+                    }
+                    let ext_canon = fs::canonicalize(&ext_path).unwrap_or(ext_path);
+                    if let Ok(rel) = ext_canon.strip_prefix(&blend_dir_c) {
+                        let rel_str = rel.to_string_lossy().replace('\\', "/");
+                        if !manifest.iter().any(|m| m.rel_path == rel_str) {
+                            if let Ok((h, sz)) = hash_file(&ext_canon) {
+                                hash_map.entry(h.clone()).or_insert(ext_canon);
+                                manifest.push(ManifestEntry {
+                                    rel_path: rel_str,
+                                    blake3: h,
+                                    size: sz,
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
+    // Materialize local staging workspace for local worker
+    {
+        let ws_c = staging_workspace.clone();
+        let m_c = manifest.clone();
+        let hm_c = hash_map.clone();
+        let allow_hl = engine_kind != EngineKind::Custom;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            for entry in &m_c {
+                if let Some(src) = hm_c.get(&entry.blake3) {
+                    let dst = ws_c.join(&entry.rel_path);
+                    if let Some(p) = dst.parent() {
+                        fs::create_dir_all(p)?;
+                    }
+                    if !allow_hl || fs::hard_link(src, &dst).is_err() {
+                        fs::copy(src, &dst)?;
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await??;
+    }
+
     // 3. Delta-sync assets to all remote hosts in parallel using BLAKE3 CAS
     let mut cas_total_bytes = 0u64;
-    let mut cas_uploaded_bytes = 0u64;
+    let mut cas_uploaded_raw_bytes = 0u64;
+    let mut cas_wire_bytes = 0u64;
     if !remote_sessions.is_empty() {
         let mut sync_tasks = Vec::new();
         for sess in &remote_sessions {
@@ -647,14 +926,15 @@ pub async fn run_distributed_render(
             sync_tasks.push(tokio::spawn(async move { s.sync_manifest(&m, &hm).await }));
         }
         for st in sync_tasks {
-            let (tot, up) = st.await??;
+            let (tot, up_raw, up_wire) = st.await??;
             cas_total_bytes = cas_total_bytes.max(tot);
-            cas_uploaded_bytes += up;
+            cas_uploaded_raw_bytes += up_raw;
+            cas_wire_bytes += up_wire;
         }
     }
 
     let cas_saved_bytes = (cas_total_bytes * remote_sessions.len() as u64)
-        .saturating_sub(cas_uploaded_bytes);
+        .saturating_sub(cas_uploaded_raw_bytes);
 
     emit_ndjson(
         opts.ndjson_progress,
@@ -663,22 +943,15 @@ pub async fn run_distributed_render(
             "job_id": job_id,
             "files": manifest.len(),
             "total_bytes": cas_total_bytes,
-            "uploaded_bytes": cas_uploaded_bytes,
+            "uploaded_raw_bytes": cas_uploaded_raw_bytes,
+            "wire_compressed_bytes": cas_wire_bytes,
             "saved_bytes": cas_saved_bytes
         }),
     );
 
-    // 4. Probe scene / video metadata & ensure required engines on remote hosts
-    let mut blend_probe: Option<BlendProbe> = None;
-    let mut required_engine_version: Option<String> = None;
-
-    if engine_kind == EngineKind::Blender {
-        if let Some(ref le) = local_engine {
-            if let Ok(p) = probe_blend(Path::new(&le.executable), &effective_input).await {
-                required_engine_version = Some(p.blender_version.clone());
-                blend_probe = Some(p);
-            }
-        } else if let Some(first_remote) = remote_sessions.first() {
+    // 4. Remote probing when client lacks local Blender/FFmpeg + ensure engines on remote hosts
+    if engine_kind == EngineKind::Blender && blend_probe.is_none() {
+        if let Some(first_remote) = remote_sessions.first() {
             if let Ok(p) = first_remote
                 .probe_blend(&job_id, &entry_rel_path, manifest.clone())
                 .await
@@ -689,7 +962,6 @@ pub async fn run_distributed_render(
         }
     }
 
-    // Ensure remote hosts have the needed engine (auto-installing portable Blender/FFmpeg if allowed)
     let mut ready_remotes: HashMap<String, Arc<RemoteHostSession>> = HashMap::new();
     let mut workers: Vec<WorkerDescriptor> = Vec::new();
 
@@ -717,7 +989,14 @@ pub async fn run_distributed_render(
         }
     }
 
-    // Decide whether local PC participates alongside remote host(s)
+    // Re-check --require-remote AFTER ensure_engine so we never silently fall back to local!
+    if opts.require_remote && ready_remotes.is_empty() {
+        bail!(
+            "No remote Holy Render host could provision the '{}' engine (--require-remote is set).",
+            engine_kind.as_str()
+        );
+    }
+
     let mut final_local_engine = local_engine;
     let should_use_local = match opts.local_mode {
         LocalMode::Off => false,
@@ -732,7 +1011,11 @@ pub async fn run_distributed_render(
     };
 
     if should_use_local {
-        if engine_kind != EngineKind::Custom && final_local_engine.is_none() && opts.auto_provision && workers.is_empty() {
+        if engine_kind != EngineKind::Custom
+            && final_local_engine.is_none()
+            && opts.auto_provision
+            && workers.is_empty()
+        {
             final_local_engine = Some(
                 ensure_engine(engine_kind.as_str(), required_engine_version.as_deref(), true)
                     .await?,
@@ -847,7 +1130,7 @@ pub async fn run_distributed_render(
             match effective_split {
                 SplitMode::Tiles => {
                     let frame = frames[0];
-                    let cols = if workers.len() >= 3 { 4 } else { 4 };
+                    let cols = if eff_w >= 1920 || workers.len() >= 3 { 4 } else { 2 };
                     let rows = if eff_w * eff_h >= 1920 * 1080 { 4 } else { 2 };
                     let tiles = compute_tile_grid(eff_w, eff_h, cols, rows);
                     let tasks: Vec<PlannedTask> = tiles
@@ -936,11 +1219,20 @@ pub async fn run_distributed_render(
                 .as_ref()
                 .map(|e| PathBuf::from(&e.executable))
                 .or_else(|| find_best_engine("ffmpeg", None).map(|e| PathBuf::from(e.executable)));
-            let probe = if let Some(ref ff) = local_ff {
+            let mut probe = if let Some(ref ff) = local_ff {
                 probe_video(ff, &opts.path).await.ok()
             } else {
                 None
             };
+            // Fallback to remote Host ffprobe when client laptop has no local FFmpeg!
+            if probe.is_none() {
+                if let Some(remote) = ready_remotes.values().next() {
+                    probe = remote
+                        .probe_video(&job_id, &entry_rel_path, manifest.clone())
+                        .await
+                        .ok();
+                }
+            }
             let duration = probe.as_ref().map(|p| p.duration_secs).unwrap_or(0.0);
             let has_audio = probe.as_ref().map(|p| p.has_audio).unwrap_or(true);
             let desired_segs = if duration > 8.0 && workers.len() > 1 {
@@ -968,7 +1260,7 @@ pub async fn run_distributed_render(
                 })
                 .collect();
 
-            let out_video = if opts.out_dir.extension().is_some() {
+            let out_video = if is_video_file_path(&opts.out_dir) {
                 opts.out_dir.clone()
             } else {
                 let stem = opts
@@ -1143,7 +1435,7 @@ pub async fn run_distributed_render(
 
     // 7. Merge & finalize outputs into destination directory
     let final_out_dir = if matches!(post_merge, PostMergePlan::ConcatFfmpegSegments { .. })
-        && opts.out_dir.extension().is_some()
+        && is_video_file_path(&opts.out_dir)
     {
         opts.out_dir
             .parent()
@@ -1165,7 +1457,8 @@ pub async fn run_distributed_render(
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("output.bin");
-                    let dst = final_out_dir.join(fname);
+                    let safe = sanitize_filename(fname)?;
+                    let dst = final_out_dir.join(safe);
                     fs::copy(src, &dst)?;
                     output_files.push(dst);
                 }
@@ -1196,7 +1489,6 @@ pub async fn run_distributed_render(
             full_height,
             tiles,
             out_name,
-            ..
         } => {
             let mut tile_pairs = Vec::new();
             for (idx, files) in &report.outcomes {
@@ -1205,7 +1497,11 @@ pub async fn run_distributed_render(
                 }
             }
             let final_img = final_out_dir.join(&out_name);
-            stitch_tiles(full_width, full_height, &tile_pairs, &final_img)?;
+            let fi_c = final_img.clone();
+            tokio::task::spawn_blocking(move || {
+                stitch_tiles(full_width, full_height, &tile_pairs, &fi_c)
+            })
+            .await??;
             output_files.push(final_img);
         }
         PostMergePlan::MergeBlenderSamples {
@@ -1213,7 +1509,6 @@ pub async fn run_distributed_render(
             format,
             denoise,
             out_name,
-            ..
         } => {
             let mut exr_inputs = Vec::new();
             for (idx, files) in &report.outcomes {
@@ -1222,7 +1517,8 @@ pub async fn run_distributed_render(
                 }
             }
             let merged_exr = stage_tmp.path().join("merged_linear.exr");
-            merge_sample_exrs(&exr_inputs, &merged_exr)?;
+            let me_c = merged_exr.clone();
+            tokio::task::spawn_blocking(move || merge_sample_exrs(&exr_inputs, &me_c)).await??;
             let final_img = final_out_dir.join(&out_name);
             let local_bexe = final_local_engine
                 .as_ref()
@@ -1303,7 +1599,8 @@ pub async fn run_distributed_render(
         straggler_rescues: report.straggler_rescues,
         retries: report.retries,
         cas_total_bytes,
-        cas_uploaded_bytes,
+        cas_uploaded_bytes: cas_uploaded_raw_bytes,
+        cas_wire_bytes,
         cas_saved_bytes,
         workers: worker_contribs,
         output_files: output_files

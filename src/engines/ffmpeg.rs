@@ -1,16 +1,24 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
+use crate::cas::{sanitize_filename, sanitize_relative_path};
 use crate::engines::provision::find_ffprobe_for;
 use crate::engines::LocalTaskResult;
 use crate::hardware::NodeHardware;
 use crate::protocol::TaskPayload;
+
+static CACHED_HAS_NVIDIA: OnceLock<bool> = OnceLock::new();
+
+fn cached_has_nvidia_gpu() -> bool {
+    *CACHED_HAS_NVIDIA.get_or_init(|| NodeHardware::probe().has_nvidia_gpu())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoProbe {
@@ -148,11 +156,12 @@ where
         bail!("Non-FFmpeg payload passed to execute_ffmpeg_segment");
     };
 
-    let input_full = workspace_dir.join(input_rel_path);
-    let output_full = output_dir.join(output_filename);
+    let safe_in = sanitize_relative_path(input_rel_path)?;
+    let safe_out = sanitize_filename(output_filename)?;
+    let input_full = workspace_dir.join(safe_in);
+    let output_full = output_dir.join(safe_out);
 
-    let hw = NodeHardware::probe();
-    let chosen_codec = if *prefer_gpu && hw.has_nvidia_gpu() && video_codec == "auto" {
+    let chosen_codec = if *prefer_gpu && cached_has_nvidia_gpu() && video_codec == "auto" {
         "h264_nvenc".to_string()
     } else if video_codec == "auto" {
         "libx264".to_string()
@@ -160,54 +169,62 @@ where
         video_codec.clone()
     };
 
-    let try_run = |codec: String, cancel: oneshot::Receiver<()>| {
-        let ffmpeg_exe = ffmpeg_exe.to_path_buf();
-        let input_full = input_full.clone();
-        let output_full = output_full.clone();
-        let extra_args = extra_args.clone();
-        let start_secs = *start_secs;
-        let duration_secs = *duration_secs;
-        let crf = *crf;
-        async move {
-            run_ffmpeg_once(
-                &ffmpeg_exe,
-                &input_full,
-                &output_full,
-                start_secs,
-                duration_secs,
-                &codec,
-                crf,
-                &extra_args,
-                cancel,
-            )
-            .await
-        }
-    };
+    // Bridge oneshot cancel_rx into a cloneable watch channel so cancellation STILL works
+    // even if NVENC fails and falls back to libx264!
+    let (cancel_watch_tx, cancel_watch_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = cancel_rx.await;
+        let _ = cancel_watch_tx.send(true);
+    });
 
-    // If NVENC fails (e.g. driver mismatch or unsupported pix_fmt), fall back smoothly to libx264
     let (res, actual_codec) = if chosen_codec.ends_with("_nvenc") {
-        let (dummy_tx, dummy_rx) = oneshot::channel();
-        let mut cancel_opt = Some(cancel_rx);
-        let first = tokio::select! {
-            r = try_run(chosen_codec.clone(), dummy_rx) => r,
-            _ = async {
-                if let Some(rx) = cancel_opt.take() {
-                    let _ = rx.await;
-                }
-            } => {
-                let _ = dummy_tx.send(());
-                bail!("FFmpeg segment cancelled");
-            }
-        };
+        let first = run_ffmpeg_once(
+            ffmpeg_exe,
+            &input_full,
+            &output_full,
+            *start_secs,
+            *duration_secs,
+            &chosen_codec,
+            *crf,
+            extra_args,
+            cancel_watch_rx.clone(),
+        )
+        .await;
         match first {
             Ok(()) => (Ok(()), chosen_codec),
-            Err(_) => {
-                let (_tx2, rx2) = oneshot::channel();
-                (try_run("libx264".to_string(), rx2).await, "libx264".to_string())
-            }
+            Err(e) if *cancel_watch_rx.borrow() => (Err(e), chosen_codec),
+            Err(_) => (
+                run_ffmpeg_once(
+                    ffmpeg_exe,
+                    &input_full,
+                    &output_full,
+                    *start_secs,
+                    *duration_secs,
+                    "libx264",
+                    *crf,
+                    extra_args,
+                    cancel_watch_rx.clone(),
+                )
+                .await,
+                "libx264".to_string(),
+            ),
         }
     } else {
-        (try_run(chosen_codec.clone(), cancel_rx).await, chosen_codec)
+        (
+            run_ffmpeg_once(
+                ffmpeg_exe,
+                &input_full,
+                &output_full,
+                *start_secs,
+                *duration_secs,
+                &chosen_codec,
+                *crf,
+                extra_args,
+                cancel_watch_rx,
+            )
+            .await,
+            chosen_codec,
+        )
     };
 
     res?;
@@ -232,8 +249,11 @@ async fn run_ffmpeg_once(
     codec: &str,
     crf: u8,
     extra_args: &[String],
-    mut cancel_rx: oneshot::Receiver<()>,
+    mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<()> {
+    if *cancel_rx.borrow() {
+        bail!("FFmpeg cancelled");
+    }
     let mut cmd = Command::new(ffmpeg_exe);
     cmd.arg("-y").arg("-hide_banner").arg("-loglevel").arg("error");
 
@@ -277,7 +297,13 @@ async fn run_ffmpeg_once(
     });
 
     tokio::select! {
-        _ = &mut cancel_rx => {
+        _ = async {
+            while !*cancel_rx.borrow() {
+                if cancel_rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        } => {
             let _ = child.kill().await;
             bail!("FFmpeg cancelled");
         }

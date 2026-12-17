@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use futures_util::stream::FuturesUnordered;
+use futures_util::StreamExt;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -11,16 +13,23 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::watch;
 use tracing::{debug, warn};
 
-use crate::config::{enumerate_lan_interfaces, machine_hostname, ClusterConfig, PROTOCOL_VERSION};
+use crate::config::{
+    enumerate_lan_interfaces, machine_hostname, preferred_lan_interfaces, ClusterConfig,
+    PROTOCOL_VERSION,
+};
 use crate::crypto::{
     compute_client_proof, compute_discovery_tag, compute_host_proof, constant_time_eq,
     derive_session_keys, random_nonce32, read_plain_frame, write_plain_frame, EncryptedReader,
     EncryptedWriter,
 };
 use crate::hardware::NodeHardware;
-use crate::protocol::{DiscoveryPayload, EngineInstall, HandshakeMsg, SignedUdpPacket};
+use crate::protocol::{
+    bincode_deserialize_bounded, bincode_serialize, DiscoveryPayload, EngineInstall, HandshakeMsg,
+    MAX_HANDSHAKE_BYTES, MAX_UDP_PAYLOAD_BYTES,
+};
 
 const DISCOVERY_MAGIC: [u8; 4] = *b"HRD1";
+const UDP_HEADER_LEN: usize = 4 + 32; // magic (4) + BLAKE3-HMAC (32)
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredHost {
@@ -40,27 +49,38 @@ pub struct AuthenticatedHostConn {
     pub writer: EncryptedWriter<tokio::net::tcp::OwnedWriteHalf>,
 }
 
+/// Fixed wire framing: [4B magic "HRD1"][32B BLAKE3-HMAC][bincode payload].
+/// Allows verifying the HMAC BEFORE running any deserialization (immune to pre-auth OOM/DoS!).
 pub fn encode_signed_udp(auth_key: &[u8; 32], payload: &DiscoveryPayload) -> Result<Vec<u8>> {
-    let payload_bytes = bincode::serialize(payload)?;
+    let payload_bytes = bincode_serialize(payload)?;
+    if (payload_bytes.len() as u64) > MAX_UDP_PAYLOAD_BYTES {
+        bail!("Discovery payload exceeds UDP limit");
+    }
     let hmac = compute_discovery_tag(auth_key, &payload_bytes);
-    let env = SignedUdpPacket {
-        magic: DISCOVERY_MAGIC,
-        payload: payload_bytes,
-        hmac,
-    };
-    Ok(bincode::serialize(&env)?)
+    let mut out = Vec::with_capacity(UDP_HEADER_LEN + payload_bytes.len());
+    out.extend_from_slice(&DISCOVERY_MAGIC);
+    out.extend_from_slice(&hmac);
+    out.extend_from_slice(&payload_bytes);
+    Ok(out)
 }
 
+/// Strictly verify magic and constant-time BLAKE3-HMAC BEFORE invoking bincode deserialization.
 pub fn decode_signed_udp(auth_key: &[u8; 32], raw: &[u8]) -> Result<DiscoveryPayload> {
-    let env: SignedUdpPacket = bincode::deserialize(raw)?;
-    if env.magic != DISCOVERY_MAGIC {
+    if raw.len() < UDP_HEADER_LEN || (raw.len() as u64) > UDP_HEADER_LEN as u64 + MAX_UDP_PAYLOAD_BYTES {
+        bail!("Invalid discovery UDP datagram length: {}", raw.len());
+    }
+    if raw[..4] != DISCOVERY_MAGIC {
         bail!("Invalid discovery magic");
     }
-    let expected = compute_discovery_tag(auth_key, &env.payload);
-    if !constant_time_eq(&env.hmac, &expected) {
+    let mut received_hmac = [0u8; 32];
+    received_hmac.copy_from_slice(&raw[4..36]);
+    let payload_slice = &raw[36..];
+
+    let expected = compute_discovery_tag(auth_key, payload_slice);
+    if !constant_time_eq(&received_hmac, &expected) {
         bail!("Invalid discovery HMAC signature");
     }
-    Ok(bincode::deserialize(&env.payload)?)
+    bincode_deserialize_bounded(payload_slice, MAX_UDP_PAYLOAD_BYTES)
 }
 
 /// Perform full mutual BLAKE3-HMAC handshake and upgrade a TCP connection to ChaCha20-Poly1305 AEAD.
@@ -91,12 +111,13 @@ pub async fn connect_and_authenticate(
         client_id: client_id.to_string(),
         client_hardware: client_hw.clone(),
     };
-    write_plain_frame(&mut wr, &bincode::serialize(&hello)?).await?;
+    write_plain_frame(&mut wr, &bincode_serialize(&hello)?).await?;
 
     let challenge_bytes = tokio::time::timeout(timeout, read_plain_frame(&mut rd))
         .await
         .context("Timeout waiting for HostChallenge")??;
-    let challenge: HandshakeMsg = bincode::deserialize(&challenge_bytes)?;
+    let challenge: HandshakeMsg =
+        bincode_deserialize_bounded(&challenge_bytes, MAX_HANDSHAKE_BYTES)?;
 
     let (host_nonce, host_proof, host_id, host_hw, dashboard_port, engines) = match challenge {
         HandshakeMsg::HostChallenge {
@@ -130,14 +151,14 @@ pub async fn connect_and_authenticate(
         compute_client_proof(&auth_key, &cluster.cluster_id, &host_nonce, &client_nonce);
     write_plain_frame(
         &mut wr,
-        &bincode::serialize(&HandshakeMsg::ClientAuth { client_proof })?,
+        &bincode_serialize(&HandshakeMsg::ClientAuth { client_proof })?,
     )
     .await?;
 
     let ack_bytes = tokio::time::timeout(timeout, read_plain_frame(&mut rd))
         .await
         .context("Timeout waiting for AuthAccepted")??;
-    match bincode::deserialize::<HandshakeMsg>(&ack_bytes)? {
+    match bincode_deserialize_bounded::<HandshakeMsg>(&ack_bytes, MAX_HANDSHAKE_BYTES)? {
         HandshakeMsg::AuthAccepted => {}
         HandshakeMsg::AuthRejected { reason } => bail!("Host rejected client auth: {reason}"),
         other => bail!("Unexpected final handshake message: {other:?}"),
@@ -173,7 +194,7 @@ pub struct HostAnnounceProvider {
     pub engines: Arc<tokio::sync::RwLock<Vec<EngineInstall>>>,
 }
 
-/// Bind UDP discovery socket with SO_REUSEADDR + multicast membership on all active IPv4 NICs.
+/// Bind UDP discovery socket with SO_REUSEADDR + multicast membership on active IPv4 NICs.
 pub fn bind_discovery_listener(port: u16, multicast_addr: &str) -> Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
@@ -185,7 +206,7 @@ pub fn bind_discovery_listener(port: u16, multicast_addr: &str) -> Result<UdpSoc
 
     if let Ok(mcast) = multicast_addr.parse::<Ipv4Addr>() {
         if mcast.is_multicast() {
-            let ifaces = enumerate_lan_interfaces();
+            let ifaces = preferred_lan_interfaces();
             if ifaces.is_empty() {
                 let _ = sock.join_multicast_v4(&mcast, &Ipv4Addr::UNSPECIFIED);
             } else {
@@ -243,7 +264,7 @@ pub async fn run_discovery_responder(
 
                 let hw = provider.hardware.read().await.clone();
                 let engs = provider.engines.read().await.clone();
-                let lan_ips: Vec<String> = enumerate_lan_interfaces()
+                let lan_ips: Vec<String> = preferred_lan_interfaces()
                     .into_iter()
                     .map(|i| i.ip.to_string())
                     .collect();
@@ -276,12 +297,11 @@ pub async fn run_discovery_responder(
     Ok(())
 }
 
-/// 3-Layer Parallel Discovery Race:
-/// 1. Direct TCP hints from cluster config (fastest: <10ms)
-/// 2. Multi-interface directed UDP subnet broadcast (skips APIPA, prioritizes physical NICs)
-/// 3. IPv4 Multicast (backup if router filters broadcast)
-///
-/// Deduplicates multi-homed hosts by `host_id` and returns authenticated connections ready to use.
+/// Fast 3-Layer Parallel Discovery Race with Early-Return Grace Window:
+/// 1. Direct TCP hints dial immediately in parallel (`FuturesUnordered`)
+/// 2. Multi-interface directed UDP subnet broadcast + IPv4 multicast run concurrently
+/// 3. Once at least one host authenticates, waits only a short 120 ms grace window for
+///    additional LAN hosts (instead of stalling 2500 ms on dead/unreachable/virtual hint IPs!).
 pub async fn discover_and_connect_hosts(
     cluster: &ClusterConfig,
     client_id: &str,
@@ -290,76 +310,113 @@ pub async fn discover_and_connect_hosts(
     explicit_hosts: &[String],
 ) -> Result<Vec<AuthenticatedHostConn>> {
     let auth_key = cluster.auth_key()?;
-    let mut candidate_addrs: Vec<(String, String)> = Vec::new();
+    let mut initial_candidates: Vec<(String, String)> = Vec::new();
     let mut seen_addrs: HashSet<String> = HashSet::new();
 
     for h in explicit_hosts {
         let addr = normalize_host_addr(h, cluster.tcp_port);
         if seen_addrs.insert(addr.clone()) {
-            candidate_addrs.push((addr, "explicit".to_string()));
+            initial_candidates.push((addr, "explicit".to_string()));
         }
     }
     for h in &cluster.host_hints {
         let addr = normalize_host_addr(h, cluster.tcp_port);
         if seen_addrs.insert(addr.clone()) {
-            candidate_addrs.push((addr, "direct-hint".to_string()));
+            initial_candidates.push((addr, "direct-hint".to_string()));
         }
     }
 
-    let connect_timeout = timeout.min(Duration::from_millis(2500));
+    let connect_timeout = timeout.min(Duration::from_millis(2000));
+    let (udp_tx, mut udp_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
 
-    // Layer 1 (direct TCP hints) runs IN PARALLEL with Layer 2/3 (multi-NIC UDP broadcast + multicast)!
-    let mut hint_handles = Vec::new();
-    for (addr, via) in &candidate_addrs {
+    // Spawn Layer 2/3 UDP multi-NIC discovery in background so it never delays Layer 1!
+    let cluster_udp = cluster.clone();
+    let udp_window = if initial_candidates.is_empty() {
+        timeout.min(Duration::from_millis(900))
+    } else {
+        timeout.min(Duration::from_millis(450))
+    };
+    let udp_task = tokio::spawn(async move {
+        udp_discover_stream(&cluster_udp, &auth_key, udp_window, udp_tx).await;
+    });
+
+    let mut dialing: FuturesUnordered<tokio::task::JoinHandle<Option<AuthenticatedHostConn>>> =
+        FuturesUnordered::new();
+
+    let spawn_dial = |addr: String, via: String| {
         let cluster_c = cluster.clone();
         let client_id_c = client_id.to_string();
         let hw_c = client_hw.clone();
-        let addr_c = addr.clone();
-        let via_c = via.clone();
-        hint_handles.push(tokio::spawn(async move {
-            connect_and_authenticate(&addr_c, &cluster_c, &client_id_c, &hw_c, &via_c, connect_timeout)
+        tokio::spawn(async move {
+            connect_and_authenticate(&addr, &cluster_c, &client_id_c, &hw_c, &via, connect_timeout)
                 .await
                 .ok()
-        }));
-    }
-
-    let udp_window = if candidate_addrs.is_empty() {
-        timeout.min(Duration::from_millis(900))
-    } else {
-        timeout.min(Duration::from_millis(350))
+        })
     };
-    let udp_candidates = udp_discover_candidates(cluster, &auth_key, udp_window).await;
 
-    let mut udp_handles = Vec::new();
-    for (addr, via) in udp_candidates {
-        if seen_addrs.insert(addr.clone()) {
-            let cluster_c = cluster.clone();
-            let client_id_c = client_id.to_string();
-            let hw_c = client_hw.clone();
-            udp_handles.push(tokio::spawn(async move {
-                connect_and_authenticate(&addr, &cluster_c, &client_id_c, &hw_c, &via, connect_timeout)
-                    .await
-                    .ok()
-            }));
-        }
+    for (addr, via) in initial_candidates {
+        dialing.push(spawn_dial(addr, via));
     }
 
-    // Deduplicate by host_id, keeping lowest-latency connection
     let mut best_by_host: HashMap<String, AuthenticatedHostConn> = HashMap::new();
-    for h in hint_handles.into_iter().chain(udp_handles.into_iter()) {
-        if let Ok(Some(conn)) = h.await {
-            let key = conn.host.host_id.clone();
-            match best_by_host.get(&key) {
-                Some(existing) if existing.host.latency_ms <= conn.host.latency_ms => {}
-                _ => {
-                    best_by_host.insert(key, conn);
+    let overall_deadline = Instant::now() + timeout.max(Duration::from_millis(500));
+    // Once first host connects, collect other fast peers for at most 120ms then return immediately!
+    let mut grace_deadline: Option<Instant> = None;
+    let mut udp_closed = false;
+
+    loop {
+        let effective_deadline = match grace_deadline {
+            Some(g) => g.min(overall_deadline),
+            None => overall_deadline,
+        };
+        let rem = effective_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        if dialing.is_empty() && udp_closed {
+            break;
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(rem) => {
+                break;
+            }
+            maybe_udp = udp_rx.recv(), if !udp_closed => {
+                match maybe_udp {
+                    Some((addr, via)) => {
+                        if seen_addrs.insert(addr.clone()) {
+                            dialing.push(spawn_dial(addr, via));
+                        }
+                    }
+                    None => {
+                        udp_closed = true;
+                    }
+                }
+            }
+            maybe_conn = dialing.next(), if !dialing.is_empty() => {
+                if let Some(Ok(Some(conn))) = maybe_conn {
+                    let key = conn.host.host_id.clone();
+                    match best_by_host.get(&key) {
+                        Some(existing) if existing.host.latency_ms <= conn.host.latency_ms => {}
+                        _ => {
+                            best_by_host.insert(key, conn);
+                        }
+                    }
+                    if grace_deadline.is_none() {
+                        grace_deadline = Some(Instant::now() + Duration::from_millis(120));
+                    }
                 }
             }
         }
     }
 
+    // Abort leftover slow hint dials & background UDP sockets immediately
+    udp_task.abort();
+    for h in dialing {
+        h.abort();
+    }
+
     let mut conns: Vec<AuthenticatedHostConn> = best_by_host.into_values().collect();
-    // Sort strongest host first
     conns.sort_by(|a, b| {
         b.host
             .hardware
@@ -370,11 +427,12 @@ pub async fn discover_and_connect_hosts(
     Ok(conns)
 }
 
-async fn udp_discover_candidates(
+async fn udp_discover_stream(
     cluster: &ClusterConfig,
     auth_key: &[u8; 32],
     window: Duration,
-) -> Vec<(String, String)> {
+    tx: tokio::sync::mpsc::UnboundedSender<(String, String)>,
+) {
     let mut nonce = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
 
@@ -385,7 +443,7 @@ async fn udp_discover_candidates(
         client_hostname: machine_hostname(),
     };
     let Ok(packet) = encode_signed_udp(auth_key, &probe) else {
-        return Vec::new();
+        return;
     };
 
     let ifaces = enumerate_lan_interfaces();
@@ -393,30 +451,45 @@ async fn udp_discover_candidates(
     let dport = cluster.discovery_port;
 
     let mut sockets: Vec<UdpSocket> = Vec::new();
-    // Per-interface sockets ensure Windows actually routes broadcast packets out physical Ethernet/Wi-Fi
     for iface in &ifaces {
+        if iface.is_virtual {
+            continue;
+        }
         if let Ok(s) = bind_ephemeral_udp(iface.ip) {
             let bcast = SocketAddr::new(IpAddr::V4(iface.broadcast), dport);
             let _ = s.send_to(&packet, bcast).await;
             let _ = s
-                .send_to(&packet, SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), dport))
+                .send_to(
+                    &packet,
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), dport),
+                )
                 .await;
             if let Some(mc) = mcast_ip {
-                let _ = s.send_to(&packet, SocketAddr::new(IpAddr::V4(mc), dport)).await;
+                let _ = s
+                    .send_to(&packet, SocketAddr::new(IpAddr::V4(mc), dport))
+                    .await;
             }
             sockets.push(s);
         }
     }
-    // Also probe loopback & wildcard for single-machine/local testing
+    // Loopback + wildcard fallback for single-machine testing or non-standard NICs
     if let Ok(s) = bind_ephemeral_udp(Ipv4Addr::UNSPECIFIED) {
         let _ = s
-            .send_to(&packet, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dport))
+            .send_to(
+                &packet,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dport),
+            )
             .await;
         let _ = s
-            .send_to(&packet, SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), dport))
+            .send_to(
+                &packet,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), dport),
+            )
             .await;
         if let Some(mc) = mcast_ip {
-            let _ = s.send_to(&packet, SocketAddr::new(IpAddr::V4(mc), dport)).await;
+            let _ = s
+                .send_to(&packet, SocketAddr::new(IpAddr::V4(mc), dport))
+                .await;
         }
         sockets.push(s);
     }
@@ -425,8 +498,8 @@ async fn udp_discover_candidates(
     for sock in sockets {
         let key_copy = *auth_key;
         let expected_cluster = cluster.cluster_id.clone();
+        let tx_c = tx.clone();
         tasks.push(tokio::spawn(async move {
-            let mut found = Vec::new();
             let mut buf = vec![0u8; 8192];
             let deadline = Instant::now() + window;
             loop {
@@ -449,12 +522,12 @@ async fn udp_discover_candidates(
                                 && cluster_id == expected_cluster
                                 && resp_nonce == nonce
                             {
-                                found.push((
+                                let _ = tx_c.send((
                                     format!("{}:{}", peer.ip(), tcp_port),
                                     "udp-discovery".to_string(),
                                 ));
                                 for ip in lan_ips {
-                                    found.push((
+                                    let _ = tx_c.send((
                                         format!("{ip}:{tcp_port}"),
                                         "udp-announce".to_string(),
                                     ));
@@ -465,17 +538,12 @@ async fn udp_discover_candidates(
                     _ => break,
                 }
             }
-            found
         }));
     }
 
-    let mut results = Vec::new();
     for t in tasks {
-        if let Ok(mut list) = t.await {
-            results.append(&mut list);
-        }
+        let _ = t.await;
     }
-    results
 }
 
 fn bind_ephemeral_udp(bind_ip: Ipv4Addr) -> Result<UdpSocket> {

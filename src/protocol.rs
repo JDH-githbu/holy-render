@@ -2,6 +2,40 @@ use serde::{Deserialize, Serialize};
 
 use crate::hardware::NodeHardware;
 
+/// Hard allocation ceiling for pre-auth UDP discovery payloads.
+pub const MAX_UDP_PAYLOAD_BYTES: u64 = 8 * 1024;
+/// Hard allocation ceiling for pre-auth TCP handshake messages.
+pub const MAX_HANDSHAKE_BYTES: u64 = 256 * 1024;
+/// Hard allocation ceiling for authenticated encrypted wire messages.
+pub const MAX_WIRE_MSG_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Serialize using canonical bincode options matching `bincode_deserialize_bounded`.
+pub fn bincode_serialize<T: Serialize>(val: &T) -> anyhow::Result<Vec<u8>> {
+    use bincode::Options;
+    Ok(bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .serialize(val)?)
+}
+
+/// Deserialize with a strict upper bound on allocations to prevent pre-auth / malicious OOM attacks.
+pub fn bincode_deserialize_bounded<'a, T: Deserialize<'a>>(
+    bytes: &'a [u8],
+    max_bytes: u64,
+) -> anyhow::Result<T> {
+    use bincode::Options;
+    if (bytes.len() as u64) > max_bytes {
+        anyhow::bail!(
+            "Serialized payload exceeds limit ({} > {} bytes)",
+            bytes.len(),
+            max_bytes
+        );
+    }
+    Ok(bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(max_bytes)
+        .deserialize(bytes)?)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum EngineKind {
     Blender,
@@ -25,14 +59,6 @@ pub struct EngineInstall {
     pub version: String,
     pub executable: String,
     pub managed: bool,
-}
-
-/// Signed UDP discovery envelope (payload is bincode-encoded DiscoveryPayload)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SignedUdpPacket {
-    pub magic: [u8; 4], // b"HRD1"
-    pub payload: Vec<u8>,
-    pub hmac: [u8; 32],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,16 +208,9 @@ pub struct TaskDispatch {
     pub payload: TaskPayload,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TaskArtifact {
-    pub filename: String,
-    /// Zstd-compressed file bytes
-    pub zstd_bytes: Vec<u8>,
-    pub raw_size: u64,
-    pub blake3: String,
-}
-
-/// Encrypted application-layer messages sent over the AEAD stream
+/// Encrypted application-layer messages sent over the AEAD stream.
+/// Large blobs (both Client->Host assets and Host->Client rendered EXR/TIFF artifacts)
+/// are streamed in <= 2 MiB chunks so frames never hit MAX_FRAME_BYTES.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WireMsg {
     Ping { seq: u64 },
@@ -210,7 +229,7 @@ pub enum WireMsg {
         missing: Vec<String>,
     },
 
-    /// Streamed zstd-compressed blob upload (chunked for large assets)
+    /// Streamed zstd-compressed blob upload (Client -> Host)
     BlobStart {
         blake3: String,
         raw_size: u64,
@@ -250,6 +269,18 @@ pub enum WireMsg {
         error: Option<String>,
     },
 
+    /// Ask host to probe a video file via ffprobe (used when client has no local FFmpeg)
+    ProbeVideo {
+        job_id: String,
+        input_rel_path: String,
+        manifest: Vec<ManifestEntry>,
+    },
+    ProbeVideoResult {
+        ok: bool,
+        probe_json: Option<String>,
+        error: Option<String>,
+    },
+
     /// Task execution lifecycle
     DispatchTask(TaskDispatch),
     TaskProgress {
@@ -259,13 +290,32 @@ pub enum WireMsg {
         percent: f32,
         detail: String,
     },
+
+    /// Streamed zstd-compressed rendered artifact return (Host -> Client), supporting arbitrary 4K/8K EXR sizes!
+    ArtifactStart {
+        job_id: String,
+        task_id: String,
+        attempt_id: u64,
+        filename: String,
+        raw_size: u64,
+        blake3: String,
+    },
+    ArtifactChunk {
+        job_id: String,
+        task_id: String,
+        attempt_id: u64,
+        filename: String,
+        zstd_chunk: Vec<u8>,
+        is_last: bool,
+    },
+
     TaskCompleted {
         job_id: String,
         task_id: String,
         attempt_id: u64,
         elapsed_ms: u64,
         device_used: String,
-        artifacts: Vec<TaskArtifact>,
+        artifact_filenames: Vec<String>,
     },
     TaskFailed {
         job_id: String,

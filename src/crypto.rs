@@ -5,7 +5,9 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024; // 64 MiB hard cap per frame
+use crate::protocol::{bincode_deserialize_bounded, bincode_serialize, MAX_HANDSHAKE_BYTES, MAX_WIRE_MSG_BYTES};
+
+pub const MAX_FRAME_BYTES: usize = MAX_WIRE_MSG_BYTES as usize; // 16 MiB frame ceiling (large assets & artifacts stream in 2 MiB chunks)
 
 pub fn random_nonce32() -> [u8; 32] {
     let mut n = [0u8; 32];
@@ -79,7 +81,7 @@ pub fn compute_discovery_tag(auth_key: &[u8; 32], payload: &[u8]) -> [u8; 32] {
 
 /// Write a plain length-prefixed frame (used ONLY during initial handshake before AEAD keys exist).
 pub async fn write_plain_frame<W: AsyncWrite + Unpin>(writer: &mut W, payload: &[u8]) -> Result<()> {
-    if payload.len() > 1024 * 1024 {
+    if payload.len() as u64 > MAX_HANDSHAKE_BYTES {
         bail!("Plain handshake frame too large: {} bytes", payload.len());
     }
     let len = payload.len() as u32;
@@ -94,7 +96,7 @@ pub async fn read_plain_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Ve
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > 1024 * 1024 {
+    if len == 0 || (len as u64) > MAX_HANDSHAKE_BYTES {
         bail!("Invalid plain handshake frame length: {len}");
     }
     let mut buf = vec![0u8; len];
@@ -158,7 +160,7 @@ impl<W: AsyncWrite + Unpin> EncryptedWriter<W> {
     }
 
     pub async fn send_msg<T: serde::Serialize>(&mut self, msg: &T) -> Result<()> {
-        let bytes = bincode::serialize(msg)?;
+        let bytes = bincode_serialize(msg)?;
         self.send_frame(&bytes).await
     }
 }
@@ -199,6 +201,6 @@ impl<R: AsyncRead + Unpin> EncryptedReader<R> {
 
     pub async fn recv_msg<T: serde::de::DeserializeOwned>(&mut self) -> Result<T> {
         let bytes = self.recv_frame().await?;
-        Ok(bincode::deserialize(&bytes)?)
+        bincode_deserialize_bounded(&bytes, MAX_WIRE_MSG_BYTES)
     }
 }

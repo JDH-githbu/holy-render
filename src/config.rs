@@ -42,6 +42,13 @@ pub struct HostConfig {
     pub cas_limit_gb: u64,
     #[serde(default = "default_true")]
     pub auto_provision_engines: bool,
+    /// Allow paired cluster clients to execute `TaskPayload::CustomCommand`.
+    /// Set to `false` on strict Blender/FFmpeg-only hosts.
+    #[serde(default = "default_true")]
+    pub allow_custom_commands: bool,
+    /// Bind Dashboard HTTP server to 0.0.0.0 instead of 127.0.0.1 (localhost-only by default for safety).
+    #[serde(default)]
+    pub dashboard_bind_lan: bool,
 }
 
 fn default_tcp_port() -> u16 {
@@ -221,10 +228,20 @@ pub fn enumerate_lan_interfaces() -> Vec<LanInterface> {
     out
 }
 
+/// Return physical LAN IPv4 addresses (falling back to virtual NICs only when zero physical NICs exist).
+pub fn preferred_lan_interfaces() -> Vec<LanInterface> {
+    let all = enumerate_lan_interfaces();
+    let physical: Vec<LanInterface> = all.iter().filter(|i| !i.is_virtual).cloned().collect();
+    if !physical.is_empty() {
+        physical
+    } else {
+        all
+    }
+}
+
 pub fn build_host_hints(tcp_port: u16) -> Vec<String> {
     let mut hints = Vec::new();
-    for iface in enumerate_lan_interfaces() {
-        // Prefer physical interfaces first; still include others at the end if needed
+    for iface in preferred_lan_interfaces() {
         let addr = format!("{}:{}", iface.ip, tcp_port);
         if !hints.contains(&addr) {
             hints.push(addr);
@@ -371,6 +388,8 @@ impl HostConfig {
                 dashboard_port: dashboard_port.unwrap_or(DEFAULT_DASHBOARD_PORT),
                 cas_limit_gb: DEFAULT_CAS_LIMIT_GB,
                 auto_provision_engines: true,
+                allow_custom_commands: true,
+                dashboard_bind_lan: false,
             }
         } else if path.is_file() {
             let mut loaded = Self::load_from(&path)?;
@@ -394,6 +413,8 @@ impl HostConfig {
                 dashboard_port: dashboard_port.unwrap_or(DEFAULT_DASHBOARD_PORT),
                 cas_limit_gb: DEFAULT_CAS_LIMIT_GB,
                 auto_provision_engines: true,
+                allow_custom_commands: true,
+                dashboard_bind_lan: false,
             }
         };
 

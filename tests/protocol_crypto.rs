@@ -8,7 +8,9 @@ use holy_render::crypto::{
 use holy_render::discovery::{connect_and_authenticate, decode_signed_udp, encode_signed_udp};
 use holy_render::hardware::NodeHardware;
 use holy_render::host::{start_host_daemon, HostRuntimeOptions};
-use holy_render::protocol::{DiscoveryPayload, WireMsg};
+use holy_render::protocol::{
+    bincode_deserialize_bounded, DiscoveryPayload, HandshakeMsg, WireMsg, MAX_HANDSHAKE_BYTES,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
@@ -123,6 +125,25 @@ fn hmac_proofs_and_signed_udp_reject_wrong_keys_or_tampering() {
     let last = packet.len() - 1;
     packet[last] ^= 0xFF;
     assert!(decode_signed_udp(&key_a, &packet).is_err());
+
+    // Pre-auth UDP OOM/DoS bomb: magic + fake HMAC + malicious u64::MAX length prefix
+    // MUST be rejected on HMAC BEFORE any bincode allocation!
+    let mut oom_udp = Vec::new();
+    oom_udp.extend_from_slice(b"HRD1");
+    oom_udp.extend_from_slice(&[0u8; 32]); // invalid HMAC
+    oom_udp.extend_from_slice(&u64::MAX.to_le_bytes());
+    oom_udp.extend_from_slice(&u64::MAX.to_le_bytes());
+    assert!(decode_signed_udp(&key_a, &oom_udp).is_err());
+
+    // Direct bounded bincode deserialization MUST reject malicious huge length prefix cleanly (no OOM/abort!)
+    let mut malicious_bincode = Vec::new();
+    malicious_bincode.extend_from_slice(&0u32.to_le_bytes()); // variant 0 (ClientHello)
+    malicious_bincode.extend_from_slice(&1u32.to_le_bytes()); // protocol_version
+    malicious_bincode.extend_from_slice(&u64::MAX.to_le_bytes()); // String len = u64::MAX!
+    assert!(
+        bincode_deserialize_bounded::<HandshakeMsg>(&malicious_bincode, MAX_HANDSHAKE_BYTES)
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -136,6 +157,8 @@ async fn real_tcp_handshake_rejects_wrong_token_and_wrong_cluster_id() {
         dashboard_port: 0,
         cas_limit_gb: 1,
         auto_provision_engines: false,
+        allow_custom_commands: true,
+        dashboard_bind_lan: false,
     };
 
     let running = start_host_daemon(HostRuntimeOptions {

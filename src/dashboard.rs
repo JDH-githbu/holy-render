@@ -1,20 +1,22 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
-use axum::http::{header, StatusCode};
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Local;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch, RwLock};
 
-use crate::config::{enumerate_lan_interfaces, ClusterConfig};
+use crate::config::{preferred_lan_interfaces, ClusterConfig};
 use crate::engines::provision::{detect_all_engines, ensure_engine};
 use crate::hardware::{GpuInfo, NodeHardware};
 use crate::kit::build_agent_kit_bytes;
@@ -94,7 +96,10 @@ pub struct DashboardSnapshot {
     pub nodes: Vec<DashboardNode>,
     pub engines: Vec<EngineInstall>,
     pub active_job: Option<DashboardActiveJob>,
-    pub latest_preview_b64: Option<String>,
+    pub active_jobs_count: usize,
+    /// Monotonic counter bumped whenever a new rendered preview PNG is ready at `/api/preview`.
+    /// Avoids flooding WebSocket broadcasts with multi-megabyte base64 payloads!
+    pub latest_preview_version: u64,
     pub latest_preview_label: Option<String>,
     pub logs: Vec<LogEntry>,
 }
@@ -102,8 +107,17 @@ pub struct DashboardSnapshot {
 pub struct DashboardHub {
     pub cluster: RwLock<ClusterConfig>,
     pub snapshot: RwLock<DashboardSnapshot>,
+    active_jobs: RwLock<HashMap<String, DashboardActiveJob>>,
+    latest_preview_png: RwLock<Option<Vec<u8>>>,
     logs: RwLock<VecDeque<LogEntry>>,
     tx: broadcast::Sender<String>,
+    dashboard_token: String,
+}
+
+fn generate_dashboard_token() -> String {
+    let mut raw = [0u8; 16];
+    OsRng.fill_bytes(&mut raw);
+    hex::encode(raw)
 }
 
 impl DashboardHub {
@@ -114,7 +128,7 @@ impl DashboardHub {
         engines: Vec<EngineInstall>,
         cas_bytes: u64,
     ) -> Arc<Self> {
-        let lan_addresses: Vec<String> = enumerate_lan_interfaces()
+        let lan_addresses: Vec<String> = preferred_lan_interfaces()
             .into_iter()
             .map(|i| format!("{}:{}", i.ip, cluster.tcp_port))
             .collect();
@@ -141,7 +155,8 @@ impl DashboardHub {
             nodes: vec![host_node],
             engines,
             active_job: None,
-            latest_preview_b64: None,
+            active_jobs_count: 0,
+            latest_preview_version: 0,
             latest_preview_label: None,
             logs: Vec::new(),
         };
@@ -149,9 +164,32 @@ impl DashboardHub {
         Arc::new(Self {
             cluster: RwLock::new(cluster),
             snapshot: RwLock::new(snap),
+            active_jobs: RwLock::new(HashMap::new()),
+            latest_preview_png: RwLock::new(None),
             logs: RwLock::new(VecDeque::with_capacity(200)),
             tx,
+            dashboard_token: generate_dashboard_token(),
         })
+    }
+
+    pub fn token(&self) -> &str {
+        &self.dashboard_token
+    }
+
+    fn verify_token(&self, provided: Option<&str>) -> bool {
+        let Some(p) = provided else {
+            return false;
+        };
+        let a = p.as_bytes();
+        let b = self.dashboard_token.as_bytes();
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for i in 0..a.len() {
+            diff |= a[i] ^ b[i];
+        }
+        diff == 0
     }
 
     pub async fn push_log(&self, message: impl Into<String>) {
@@ -204,6 +242,7 @@ impl DashboardHub {
         self.broadcast().await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn record_task_state(
         &self,
         job_id: &str,
@@ -217,10 +256,10 @@ impl DashboardHub {
         worker_role: Option<String>,
     ) {
         {
-            let mut snap = self.snapshot.write().await;
-            let job = snap
-                .active_job
-                .get_or_insert_with(|| DashboardActiveJob {
+            let mut jobs = self.active_jobs.write().await;
+            let job = jobs
+                .entry(job_id.to_string())
+                .or_insert_with(|| DashboardActiveJob {
                     job_id: job_id.to_string(),
                     engine: engine.to_string(),
                     label: job_label.to_string(),
@@ -229,18 +268,12 @@ impl DashboardHub {
                     straggler_rescues: 0,
                     tasks: Vec::new(),
                 });
-            if job.job_id != job_id {
-                *job = DashboardActiveJob {
-                    job_id: job_id.to_string(),
-                    engine: engine.to_string(),
-                    label: job_label.to_string(),
-                    total_tasks,
-                    completed_tasks: 0,
-                    straggler_rescues: 0,
-                    tasks: Vec::new(),
-                };
-            }
+
             if let Some(cell) = job.tasks.iter_mut().find(|t| t.id == task_id) {
+                if cell.status == "running" && status == "running" {
+                    // Duplicate attempt observed on same task -> rescue!
+                    job.straggler_rescues += 1;
+                }
                 cell.status = status.to_string();
                 cell.worker_name = worker_name;
                 cell.worker_role = worker_role;
@@ -254,6 +287,14 @@ impl DashboardHub {
                 });
             }
             job.completed_tasks = job.tasks.iter().filter(|t| t.status == "done").count();
+
+            let updated = job.clone();
+            let count = jobs.len();
+            drop(jobs);
+
+            let mut snap = self.snapshot.write().await;
+            snap.active_job = Some(updated);
+            snap.active_jobs_count = count;
             if status == "done" {
                 snap.total_tasks_served += 1;
             }
@@ -261,12 +302,11 @@ impl DashboardHub {
         self.broadcast().await;
     }
 
-    pub async fn set_preview_png(&self, png_bytes: &[u8], label: String) {
-        use base64::Engine;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+    pub async fn set_preview_png(&self, png_bytes: Vec<u8>, label: String) {
+        *self.latest_preview_png.write().await = Some(png_bytes);
         {
             let mut snap = self.snapshot.write().await;
-            snap.latest_preview_b64 = Some(b64);
+            snap.latest_preview_version = snap.latest_preview_version.saturating_add(1);
             snap.latest_preview_label = Some(label);
         }
         self.broadcast().await;
@@ -274,15 +314,15 @@ impl DashboardHub {
 
     pub async fn clear_active_job(&self, job_id: &str) {
         {
+            let mut jobs = self.active_jobs.write().await;
+            jobs.remove(job_id);
+            let next_active = jobs.values().next().cloned();
+            let count = jobs.len();
+            drop(jobs);
+
             let mut snap = self.snapshot.write().await;
-            if snap
-                .active_job
-                .as_ref()
-                .map(|j| j.job_id == job_id)
-                .unwrap_or(false)
-            {
-                snap.active_job = None;
-            }
+            snap.active_job = next_active;
+            snap.active_jobs_count = count;
         }
         self.broadcast().await;
     }
@@ -306,6 +346,7 @@ impl DashboardHub {
 pub async fn start_dashboard_server(
     hub: Arc<DashboardHub>,
     port: u16,
+    bind_lan: bool,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let app = Router::new()
@@ -314,12 +355,14 @@ pub async fn start_dashboard_server(
         .route("/api/engines", get(engines_handler))
         .route("/api/engines/install", post(install_engine_handler))
         .route("/api/export-kit", get(export_kit_handler))
+        .route("/api/preview", get(preview_handler))
         .route("/ws", get(ws_handler))
         .with_state(hub);
 
-    let listener = match TcpListener::bind(("0.0.0.0", port)).await {
+    let bind_host = if bind_lan { "0.0.0.0" } else { "127.0.0.1" };
+    let listener = match TcpListener::bind((bind_host, port)).await {
         Ok(l) => l,
-        Err(_) if port != 0 => TcpListener::bind(("0.0.0.0", 0)).await?,
+        Err(_) if port != 0 => TcpListener::bind((bind_host, 0)).await?,
         Err(e) => return Err(e.into()),
     };
     let local_addr = listener.local_addr()?;
@@ -339,8 +382,9 @@ pub async fn start_dashboard_server(
     Ok((local_addr, handle))
 }
 
-async fn index_handler() -> Html<&'static str> {
-    Html(DASHBOARD_HTML)
+async fn index_handler(State(hub): State<Arc<DashboardHub>>) -> Html<String> {
+    let injected = DASHBOARD_HTML.replace("__HOLY_DASHBOARD_TOKEN__", hub.token());
+    Html(injected)
 }
 
 async fn status_handler(State(hub): State<Arc<DashboardHub>>) -> Json<DashboardSnapshot> {
@@ -359,8 +403,21 @@ struct InstallReq {
 
 async fn install_engine_handler(
     State(hub): State<Arc<DashboardHub>>,
+    headers: HeaderMap,
     Json(req): Json<InstallReq>,
-) -> Json<serde_json::Value> {
+) -> Response {
+    let provided = headers.get("x-holy-token").and_then(|v| v.to_str().ok());
+    if !hub.verify_token(provided) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "Forbidden: missing or invalid X-Holy-Token"
+            })),
+        )
+            .into_response();
+    }
+
     hub.push_log(format!("Installing portable engine '{}'...", req.engine))
         .await;
     match ensure_engine(&req.engine, req.version.as_deref(), true).await {
@@ -372,24 +429,53 @@ async fn install_engine_handler(
                 inst.kind, inst.version, inst.executable
             ))
             .await;
-            Json(serde_json::json!({
-                "ok": true,
-                "engine": inst.kind,
-                "version": inst.version,
-                "path": inst.executable
-            }))
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "engine": inst.kind,
+                    "version": inst.version,
+                    "path": inst.executable
+                })),
+            )
+                .into_response()
         }
         Err(e) => {
             hub.push_log(format!("Engine install failed: {e}")).await;
-            Json(serde_json::json!({ "ok": false, "error": e.to_string() }))
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+            )
+                .into_response()
         }
     }
 }
 
-async fn export_kit_handler(State(hub): State<Arc<DashboardHub>>) -> Response {
+#[derive(Deserialize)]
+struct TokenQuery {
+    token: Option<String>,
+}
+
+async fn export_kit_handler(
+    State(hub): State<Arc<DashboardHub>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    let provided = headers
+        .get("x-holy-token")
+        .and_then(|v| v.to_str().ok())
+        .or(q.token.as_deref());
+    if !hub.verify_token(provided) {
+        return (
+            StatusCode::FORBIDDEN,
+            "Forbidden: valid dashboard token required to export cluster credentials",
+        )
+            .into_response();
+    }
+
     let cluster = hub.cluster.read().await.clone();
-    match build_agent_kit_bytes(&cluster) {
-        Ok(bytes) => (
+    match tokio::task::spawn_blocking(move || build_agent_kit_bytes(&cluster)).await {
+        Ok(Ok(bytes)) => (
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, "application/zip"),
@@ -401,11 +487,34 @@ async fn export_kit_handler(State(hub): State<Arc<DashboardHub>>) -> Response {
             bytes,
         )
             .into_response(),
-        Err(e) => (
+        Ok(Err(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to build agent kit: {e}"),
         )
             .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Kit builder task failed: {e}"),
+        )
+            .into_response(),
+    }
+}
+
+async fn preview_handler(State(hub): State<Arc<DashboardHub>>) -> Response {
+    let ver = hub.snapshot.read().await.latest_preview_version;
+    let png = hub.latest_preview_png.read().await.clone();
+    match png {
+        Some(bytes) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "image/png".to_string()),
+                (header::ETAG, format!("\"v{ver}\"")),
+                (header::CACHE_CONTROL, "no-cache".to_string()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -417,7 +526,6 @@ async fn ws_handler(
 }
 
 async fn handle_ws(mut socket: WebSocket, hub: Arc<DashboardHub>) {
-    // Send immediate snapshot on connect
     let initial = hub.snapshot.read().await.clone();
     if let Ok(json) = serde_json::to_string(&initial) {
         if socket.send(Message::Text(json.into())).await.is_err() {

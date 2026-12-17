@@ -174,6 +174,7 @@ pub fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "path": { "type": "string", "description": "Absolute path to the .blend file" },
                     "out_dir": { "type": "string", "description": "Directory where rendered frame(s) will be saved" },
+                    "sync_dir": { "type": "string", "description": "Optional project root directory containing external textures, HDRIs, VDBs or linked libraries to delta-sync via BLAKE3 CAS" },
                     "frames": { "type": "string", "description": "Frame range, e.g. '1-120', '1', '1-50:2' (defaults to scene range)" },
                     "split": { "type": "string", "enum": ["auto", "frames", "tiles", "samples"], "description": "Splitting strategy (default 'auto')" },
                     "local": { "type": "string", "enum": ["auto", "on", "off"], "description": "Local PC participation (default 'auto')" },
@@ -208,6 +209,7 @@ pub fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "path": { "type": "string", "description": "Input project file or directory" },
                     "out_dir": { "type": "string", "description": "Output directory" },
+                    "sync_dir": { "type": "string", "description": "Optional project root directory to delta-sync alongside path" },
                     "frames": { "type": "string", "description": "Frame/task range, e.g. '1-60'" },
                     "cmd": { "type": "string", "description": "Command template using {input}, {output}, {output_dir}, {frame}, {start}, {end}, {threads}" },
                     "preset": { "type": "string", "enum": ["after-effects", "cinema4d", "maya", "houdini", "hyperframes"] },
@@ -274,7 +276,7 @@ async fn dispatch_tool_call(
             );
             let opts = RenderOptions {
                 path,
-                sync_dir: None,
+                sync_dir: args.get("sync_dir").and_then(|v| v.as_str()).map(PathBuf::from),
                 out_dir,
                 engine: Some("blender".into()),
                 frames: args.get("frames").and_then(|v| v.as_str()).map(|s| s.to_string()),
@@ -367,7 +369,7 @@ async fn dispatch_tool_call(
             );
             let opts = RenderOptions {
                 path,
-                sync_dir: None,
+                sync_dir: args.get("sync_dir").and_then(|v| v.as_str()).map(PathBuf::from),
                 out_dir,
                 engine: Some("custom".into()),
                 frames: args.get("frames").and_then(|v| v.as_str()).map(|s| s.to_string()),

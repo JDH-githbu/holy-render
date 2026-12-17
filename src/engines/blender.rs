@@ -10,6 +10,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
+use crate::cas::{sanitize_filename, sanitize_relative_path};
 use crate::engines::LocalTaskResult;
 use crate::protocol::{SampleChunkSpec, TaskPayload, TileSpec};
 
@@ -370,7 +371,19 @@ pub fn tonemap_exr_to_png(exr_path: &Path, png_path: &Path) -> Result<()> {
     if let Some(parent) = png_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    out.save(png_path)?;
+    // JPEG does not support an alpha channel — convert RGBA8 -> RGB8 for .jpg/.jpeg outputs!
+    let is_jpeg = png_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+        .unwrap_or(false);
+    if is_jpeg {
+        image::DynamicImage::ImageRgba8(out)
+            .to_rgb8()
+            .save(png_path)?;
+    } else {
+        out.save(png_path)?;
+    }
     Ok(())
 }
 
@@ -524,8 +537,10 @@ where
         _ => bail!("Non-Blender payload passed to execute_blender_task"),
     };
 
-    let blend_full = workspace_dir.join(&blend_rel);
-    let out_full = output_dir.join(&out_name);
+    let safe_blend_rel = sanitize_relative_path(&blend_rel)?;
+    let safe_out_name = sanitize_filename(&out_name)?;
+    let blend_full = workspace_dir.join(safe_blend_rel);
+    let out_full = output_dir.join(safe_out_name);
 
     let mut cmd = Command::new(blender_exe);
     cmd.arg("-b")

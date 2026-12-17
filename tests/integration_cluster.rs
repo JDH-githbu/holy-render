@@ -33,6 +33,8 @@ async fn e2e_collaborative_render_and_cas_dedup_over_real_encrypted_tcp() {
         dashboard_port: 0,
         cas_limit_gb: 1,
         auto_provision_engines: false,
+        allow_custom_commands: true,
+        dashboard_bind_lan: false,
     };
 
     let running = start_host_daemon(HostRuntimeOptions {
@@ -186,23 +188,63 @@ async fn e2e_collaborative_render_and_cas_dedup_over_real_encrypted_tcp() {
     assert_eq!(status_json["cluster_id"], running.config.cluster.cluster_id);
     assert!(status_json["total_tasks_served"].as_u64().unwrap() >= 3);
 
-    // Live WebSocket must stream immediate JSON snapshot
+    // Live WebSocket must stream lightweight JSON snapshot (no multi-MB base64 preview inside WS!)
     let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{}/ws", dash_addr.port()))
         .await
         .expect("WebSocket connect must succeed");
     let first_msg = ws.next().await.expect("initial WS message").unwrap();
     let ws_val: serde_json::Value = serde_json::from_str(&first_msg.into_text().unwrap()).unwrap();
     assert_eq!(ws_val["cluster_id"], running.config.cluster.cluster_id);
+    assert!(ws_val.get("latest_preview_b64").is_none());
+    assert!(ws_val.get("latest_preview_version").is_some());
 
-    // Live /api/export-kit must return a valid downloadable ZIP archive
-    let kit_resp = http
+    // Security: /api/export-kit and /api/engines/install MUST return 403 Forbidden without token!
+    let unauth_kit = http
         .get(format!("http://127.0.0.1:{}/api/export-kit", dash_addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unauth_kit.status(),
+        403,
+        "/api/export-kit must reject unauthenticated requests"
+    );
+
+    let unauth_install = http
+        .post(format!("http://127.0.0.1:{}/api/engines/install", dash_addr.port()))
+        .json(&serde_json::json!({ "engine": "ffmpeg" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unauth_install.status(),
+        403,
+        "POST /api/engines/install must reject CSRF/unauthenticated requests"
+    );
+
+    // With valid per-session dashboard token, /api/export-kit serves a valid ZIP
+    let kit_resp = http
+        .get(format!(
+            "http://127.0.0.1:{}/api/export-kit?token={}",
+            dash_addr.port(),
+            running.hub.token()
+        ))
         .send()
         .await
         .unwrap();
     assert_eq!(kit_resp.status(), 200);
     let zip_bytes = kit_resp.bytes().await.unwrap();
     assert!(zip_bytes.starts_with(b"PK"), "/api/export-kit must serve a valid ZIP file");
+
+    // Verify /api/preview serves PNG bytes after preview update without bloating WS
+    running.hub.set_preview_png(vec![0x89, b'P', b'N', b'G'], "Frame 1".into()).await;
+    let prev_resp = http
+        .get(format!("http://127.0.0.1:{}/api/preview", dash_addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prev_resp.status(), 200);
+    assert_eq!(prev_resp.bytes().await.unwrap().as_ref(), &[0x89, b'P', b'N', b'G']);
 
     running.shutdown();
 }
@@ -227,6 +269,8 @@ async fn e2e_udp_lan_discovery_finds_host_with_zero_ip_hints() {
         dashboard_port: 0,
         cas_limit_gb: 1,
         auto_provision_engines: false,
+        allow_custom_commands: true,
+        dashboard_bind_lan: false,
     };
 
     let running = start_host_daemon(HostRuntimeOptions {
@@ -285,6 +329,8 @@ async fn e2e_multi_host_n_to_n_cluster_collaborative_render() {
             dashboard_port: 0,
             cas_limit_gb: 1,
             auto_provision_engines: false,
+            allow_custom_commands: true,
+            dashboard_bind_lan: false,
         },
         cas_root: Some(tmp.path().join("cas_a")),
         work_root: Some(tmp.path().join("work_a")),
@@ -301,6 +347,8 @@ async fn e2e_multi_host_n_to_n_cluster_collaborative_render() {
             dashboard_port: 0,
             cas_limit_gb: 1,
             auto_provision_engines: false,
+            allow_custom_commands: true,
+            dashboard_bind_lan: false,
         },
         cas_root: Some(tmp.path().join("cas_b")),
         work_root: Some(tmp.path().join("work_b")),
@@ -389,6 +437,8 @@ async fn e2e_real_binary_zip_kit_zero_config_connect_legacy_cli_and_mcp_stdio() 
         dashboard_port: 0,
         cas_limit_gb: 1,
         auto_provision_engines: false,
+        allow_custom_commands: true,
+        dashboard_bind_lan: false,
     };
 
     let running = start_host_daemon(HostRuntimeOptions {
@@ -545,6 +595,225 @@ async fn e2e_real_binary_zip_kit_zero_config_connect_legacy_cli_and_mcp_stdio() 
             .unwrap()
             .len(),
         1
+    );
+
+    running.shutdown();
+}
+
+#[tokio::test]
+async fn e2e_large_multichunk_artifact_streaming_and_custom_policy_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cluster = ClusterConfig::new_random(0, 0);
+    cluster.host_hints.clear();
+
+    // 1. Host with allow_custom_commands = true streams a 5 MiB incompressible artifact across multiple 2 MiB chunks
+    let host_ok = start_host_daemon(HostRuntimeOptions {
+        config: HostConfig {
+            cluster: cluster.clone(),
+            dashboard_port: 0,
+            cas_limit_gb: 1,
+            auto_provision_engines: false,
+            allow_custom_commands: true,
+            dashboard_bind_lan: false,
+        },
+        cas_root: Some(tmp.path().join("cas_ok")),
+        work_root: Some(tmp.path().join("work_ok")),
+        enable_discovery: false,
+        enable_dashboard: false,
+    })
+    .await
+    .unwrap();
+
+    let mut client_cfg = host_ok.config.cluster.clone();
+    client_cfg.host_hints = vec![format!("127.0.0.1:{}", host_ok.tcp_addr.port())];
+    let cfg_path = tmp.path().join("ok.cluster.json");
+    client_cfg.save_to(&cfg_path).unwrap();
+
+    // Generate 5 MiB incompressible deterministic random bytes as input & copy it out as rendered artifact
+    let mut big_payload = vec![0u8; 5 * 1024 * 1024];
+    let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+    for chunk in big_payload.chunks_exact_mut(8) {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        chunk.copy_from_slice(&state.to_le_bytes());
+    }
+    let expected_hash = blake3::hash(&big_payload).to_hex().to_string();
+    let big_in = tmp.path().join("big_exr.bin");
+    fs::write(&big_in, &big_payload).unwrap();
+
+    let copy_cmd = if cfg!(windows) {
+        r#"copy /Y "{input}" "{output}""#.to_string()
+    } else {
+        r#"cp "{input}" "{output}""#.to_string()
+    };
+
+    let out_dir = tmp.path().join("big_out");
+    let summary = run_distributed_render(
+        Some(&cfg_path),
+        RenderOptions {
+            path: big_in.clone(),
+            sync_dir: None,
+            out_dir: out_dir.clone(),
+            engine: Some("custom".into()),
+            frames: Some("1".into()),
+            split_mode: SplitMode::Frames,
+            local_mode: LocalMode::Off, // force remote Host to stream 5 MiB artifact back over AEAD TCP!
+            samples: None,
+            device: "auto".into(),
+            format: Some("bin".into()),
+            res_x: None,
+            res_y: None,
+            to_video: None,
+            fps: None,
+            ffmpeg_codec: "auto".into(),
+            crf: 20,
+            custom_cmd: Some(copy_cmd.clone()),
+            custom_preset: None,
+            auto_provision: false,
+            pack_assets: false,
+            require_remote: true,
+            timeout_secs: 4,
+            explicit_hosts: Vec::new(),
+            ndjson_progress: false,
+        },
+    )
+    .await
+    .expect("5 MiB multi-chunk artifact return must succeed");
+
+    assert!(summary.ok);
+    let returned_bytes = fs::read(out_dir.join("frame_0001.bin")).unwrap();
+    assert_eq!(returned_bytes.len(), big_payload.len());
+    assert_eq!(
+        blake3::hash(&returned_bytes).to_hex().to_string(),
+        expected_hash,
+        "multi-chunk streamed artifact must be byte-for-byte identical"
+    );
+    host_ok.shutdown();
+
+    // 2. Host with allow_custom_commands = false MUST reject TaskPayload::CustomCommand!
+    let host_strict = start_host_daemon(HostRuntimeOptions {
+        config: HostConfig {
+            cluster: ClusterConfig::new_random(0, 0),
+            dashboard_port: 0,
+            cas_limit_gb: 1,
+            auto_provision_engines: false,
+            allow_custom_commands: false,
+            dashboard_bind_lan: false,
+        },
+        cas_root: Some(tmp.path().join("cas_strict")),
+        work_root: Some(tmp.path().join("work_strict")),
+        enable_discovery: false,
+        enable_dashboard: false,
+    })
+    .await
+    .unwrap();
+
+    let mut strict_cfg = host_strict.config.cluster.clone();
+    strict_cfg.host_hints = vec![format!("127.0.0.1:{}", host_strict.tcp_addr.port())];
+    let strict_cfg_path = tmp.path().join("strict.cluster.json");
+    strict_cfg.save_to(&strict_cfg_path).unwrap();
+
+    let err = run_distributed_render(
+        Some(&strict_cfg_path),
+        RenderOptions {
+            path: big_in,
+            sync_dir: None,
+            out_dir: tmp.path().join("strict_out"),
+            engine: Some("custom".into()),
+            frames: Some("1".into()),
+            split_mode: SplitMode::Frames,
+            local_mode: LocalMode::Off,
+            samples: None,
+            device: "auto".into(),
+            format: Some("bin".into()),
+            res_x: None,
+            res_y: None,
+            to_video: None,
+            fps: None,
+            ffmpeg_codec: "auto".into(),
+            crf: 20,
+            custom_cmd: Some(copy_cmd),
+            custom_preset: None,
+            auto_provision: false,
+            pack_assets: false,
+            require_remote: true,
+            timeout_secs: 4,
+            explicit_hosts: Vec::new(),
+            ndjson_progress: false,
+        },
+    )
+    .await
+    .expect_err("strict host with allow_custom_commands=false must reject custom commands");
+    assert!(
+        err.to_string().to_lowercase().contains("disabled"),
+        "expected policy disabled error, got: {err}"
+    );
+    host_strict.shutdown();
+}
+
+#[tokio::test]
+async fn e2e_fast_discovery_ignores_dead_blackhole_hints_and_host_config_keeps_ports() {
+    use holy_render::discovery::discover_and_connect_hosts;
+    use holy_render::hardware::NodeHardware;
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Verify HostConfig::load_or_init preserves custom ports when CLI overrides are None
+    let hc_path = tmp.path().join("host.json");
+    let (cfg1, _) = HostConfig::load_or_init(Some(&hc_path), Some(48111), Some(48112), Some(48113), None).unwrap();
+    assert_eq!(cfg1.cluster.tcp_port, 48111);
+    assert_eq!(cfg1.cluster.discovery_port, 48112);
+    assert_eq!(cfg1.dashboard_port, 48113);
+
+    let (cfg2, _) = HostConfig::load_or_init(Some(&hc_path), None, None, None, None).unwrap();
+    assert_eq!(cfg2.cluster.tcp_port, 48111, "custom TCP port in host.json must be preserved");
+    assert_eq!(cfg2.cluster.discovery_port, 48112, "custom UDP port in host.json must be preserved");
+    assert_eq!(cfg2.dashboard_port, 48113, "custom dashboard port in host.json must be preserved");
+
+    // 2. Verify discovery connects rapidly even with unreachable blackhole RFC-5737 IPs in host_hints!
+    let mut cluster = ClusterConfig::new_random(0, 0);
+    cluster.host_hints.clear();
+    let running = start_host_daemon(HostRuntimeOptions {
+        config: HostConfig {
+            cluster,
+            dashboard_port: 0,
+            cas_limit_gb: 1,
+            auto_provision_engines: false,
+            allow_custom_commands: true,
+            dashboard_bind_lan: false,
+        },
+        cas_root: Some(tmp.path().join("cas")),
+        work_root: Some(tmp.path().join("work")),
+        enable_discovery: false,
+        enable_dashboard: false,
+    })
+    .await
+    .unwrap();
+
+    let mut noisy_cluster = running.config.cluster.clone();
+    noisy_cluster.host_hints = vec![
+        "192.0.2.1:47920".to_string(),     // RFC-5737 blackhole IP (drops SYN)
+        "198.51.100.1:47920".to_string(),  // RFC-5737 blackhole IP (drops SYN)
+        format!("127.0.0.1:{}", running.tcp_addr.port()),
+    ];
+
+    let hw = NodeHardware::probe();
+    let t0 = Instant::now();
+    let conns = discover_and_connect_hosts(
+        &noisy_cluster,
+        "fast-laptop",
+        &hw,
+        Duration::from_secs(4),
+        &[],
+    )
+    .await
+    .unwrap();
+    let elapsed_ms = t0.elapsed().as_millis();
+
+    assert_eq!(conns.len(), 1);
+    assert!(
+        elapsed_ms < 700,
+        "discovery stalled for {elapsed_ms}ms on dead hint IPs (should return fast via grace window!)"
     );
 
     running.shutdown();

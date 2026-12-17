@@ -58,13 +58,19 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
 
     match cli.command {
         Commands::Host(args) => {
-            let (host_cfg, cfg_file) = HostConfig::load_or_init(
+            let (mut host_cfg, cfg_file) = HostConfig::load_or_init(
                 args.host_config.as_deref(),
-                Some(args.port),
-                Some(args.discovery_port),
-                Some(args.dashboard_port),
+                args.port,
+                args.discovery_port,
+                args.dashboard_port,
                 args.join.as_deref(),
             )?;
+            if args.no_custom_commands {
+                host_cfg.allow_custom_commands = false;
+            }
+            if args.dashboard_lan {
+                host_cfg.dashboard_bind_lan = true;
+            }
 
             let running = start_host_daemon(HostRuntimeOptions {
                 config: host_cfg,

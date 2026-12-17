@@ -1,16 +1,32 @@
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use regex::Regex;
 use sha2::{Digest, Sha256};
+use tokio::sync::Mutex as TokioMutex;
 use tracing::info;
 
 use crate::config::engines_dir;
 use crate::protocol::EngineInstall;
+
+static ENGINE_INSTALL_LOCKS: OnceLock<StdMutex<HashMap<String, Arc<TokioMutex<()>>>>> =
+    OnceLock::new();
+
+fn engine_lock_for(key: &str) -> Arc<TokioMutex<()>> {
+    let map = ENGINE_INSTALL_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = map.lock().expect("engine install lock poisoned");
+    Arc::clone(
+        guard
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(TokioMutex::new(()))),
+    )
+}
 
 /// Discover all installed Blender and FFmpeg binaries on this machine
 /// (managed portable installs, PATH, Program Files, Steam, Scoop, Chocolatey, Windows Registry).
@@ -314,7 +330,7 @@ fn detect_registry_exe(display_match: &str, exe_name: &str) -> Vec<PathBuf> {
 }
 
 /// Ensure an engine is available locally, optionally downloading an official portable Windows build
-/// with SHA256 verification.
+/// with fail-closed SHA256 verification and singleflight concurrency serialization.
 pub async fn ensure_engine(
     kind: &str,
     desired_version: Option<&str>,
@@ -330,15 +346,9 @@ pub async fn ensure_engine(
         });
     }
 
-    if let Some(existing) = find_best_engine(&kind_l, desired_version) {
-        // If a specific Blender major.minor was requested and we don't have it, allow downloading exact match
-        let matches_desired = match (&kind_l[..], desired_version) {
-            ("blender", Some(dv)) => major_minor(&existing.version) == major_minor(dv),
-            _ => true,
-        };
-        if matches_desired || !allow_download {
-            return Ok(existing);
-        }
+    // Fast path without taking download lock
+    if let Some(existing) = find_matching_existing(&kind_l, desired_version, allow_download) {
+        return Ok(existing);
     }
 
     if !allow_download {
@@ -350,10 +360,40 @@ pub async fn ensure_engine(
         );
     }
 
+    // Singleflight lock per (engine, series) so 8 concurrent tasks never race on the same download/extract!
+    let lock_key = format!(
+        "{kind_l}:{}",
+        desired_version.map(major_minor).unwrap_or_else(|| "latest".into())
+    );
+    let lock = engine_lock_for(&lock_key);
+    let _guard = lock.lock().await;
+
+    // Double-check after acquiring lock in case an earlier waiter just finished installing it
+    if let Some(existing) = find_matching_existing(&kind_l, desired_version, allow_download) {
+        return Ok(existing);
+    }
+
     match kind_l.as_str() {
         "blender" => install_portable_blender(desired_version).await,
         "ffmpeg" => install_portable_ffmpeg().await,
         other => bail!("Auto-provisioning is only supported for 'blender' and 'ffmpeg', not '{other}'"),
+    }
+}
+
+fn find_matching_existing(
+    kind_l: &str,
+    desired_version: Option<&str>,
+    allow_download: bool,
+) -> Option<EngineInstall> {
+    let existing = find_best_engine(kind_l, desired_version)?;
+    let matches_desired = match (kind_l, desired_version) {
+        ("blender", Some(dv)) => major_minor(&existing.version) == major_minor(dv),
+        _ => true,
+    };
+    if matches_desired || !allow_download {
+        Some(existing)
+    } else {
+        None
     }
 }
 
@@ -511,6 +551,19 @@ async fn download_and_verify(
     dest: &Path,
     expected_sha256: Option<&str>,
 ) -> Result<()> {
+    let allow_unverified = std::env::var("HOLY_RENDER_ALLOW_UNVERIFIED_DOWNLOAD")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    let expected = match expected_sha256 {
+        Some(sha) if sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()) => Some(sha),
+        _ if allow_unverified => None,
+        _ => bail!(
+            "Refusing to install unverified archive from {url}: official SHA-256 checksum was unavailable (fail-closed). \
+             Set HOLY_RENDER_ALLOW_UNVERIFIED_DOWNLOAD=1 only if you explicitly wish to bypass checksum verification."
+        ),
+    };
+
     let resp = client
         .get(url)
         .send()
@@ -531,12 +584,12 @@ async fn download_and_verify(
     file.flush()?;
     drop(file);
 
-    if let Some(expected) = expected_sha256 {
+    if let Some(expected_hex) = expected {
         let actual = hex::encode(hasher.finalize());
-        if !actual.eq_ignore_ascii_case(expected) {
+        if !actual.eq_ignore_ascii_case(expected_hex) {
             let _ = fs::remove_file(dest);
             bail!(
-                "SHA256 verification failed for {url}: expected {expected}, got {actual}"
+                "SHA256 verification failed for {url}: expected {expected_hex}, got {actual}"
             );
         }
     }

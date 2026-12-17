@@ -250,18 +250,29 @@ pub fn is_mcp_installed(config_path: &Path, format: ConfigFormat) -> bool {
     }
 }
 
-fn create_backup_if_exists(path: &Path) -> Result<Option<PathBuf>> {
+/// Create a pre-install backup without ever overwriting an existing original `.holy-render.bak`.
+/// For uninstalls, writes a distinct `.holy-render.uninstall.bak` so the original pre-install state stays intact.
+fn create_backup_if_exists(path: &Path, is_uninstall: bool) -> Result<Option<PathBuf>> {
     if !path.is_file() {
         return Ok(None);
     }
-    let bak = PathBuf::from(format!("{}.holy-render.bak", path.display()));
+    let bak = if is_uninstall {
+        PathBuf::from(format!("{}.holy-render.uninstall.bak", path.display()))
+    } else {
+        let orig_bak = PathBuf::from(format!("{}.holy-render.bak", path.display()));
+        if orig_bak.is_file() {
+            // Preserve the user's true original pre-install backup untouched!
+            return Ok(Some(orig_bak));
+        }
+        orig_bak
+    };
     fs::copy(path, &bak)
         .with_context(|| format!("Failed to create config backup {}", bak.display()))?;
     Ok(Some(bak))
 }
 
 pub fn install_target(spec: &AgentTargetSpec, exe_path: &Path) -> Result<SetupActionOutcome> {
-    let backup = create_backup_if_exists(&spec.config_path)?;
+    let backup = create_backup_if_exists(&spec.config_path, false)?;
 
     match spec.format {
         ConfigFormat::JsonMcpServers => {
@@ -302,7 +313,7 @@ pub fn uninstall_target(spec: &AgentTargetSpec) -> Result<SetupActionOutcome> {
     let mut backup = None;
 
     if spec.config_path.is_file() && is_mcp_installed(&spec.config_path, spec.format) {
-        backup = create_backup_if_exists(&spec.config_path)?;
+        backup = create_backup_if_exists(&spec.config_path, true)?;
         removed_mcp = match spec.format {
             ConfigFormat::JsonMcpServers => uninstall_mcp_json(&spec.config_path, "mcpServers")?,
             ConfigFormat::JsonVsCodeServers => uninstall_mcp_json(&spec.config_path, "servers")?,
@@ -473,6 +484,30 @@ pub fn uninstall_mcp_toml(config_path: &Path) -> Result<bool> {
 }
 
 #[cfg(windows)]
+fn write_user_path_preserving_type(
+    env: &winreg::RegKey,
+    new_path: &str,
+    use_expand_sz: bool,
+) -> Result<()> {
+    use winreg::enums::RegType;
+    use winreg::RegValue;
+
+    if use_expand_sz || new_path.contains('%') {
+        let mut wide: Vec<u16> = new_path.encode_utf16().collect();
+        wide.push(0);
+        let bytes: Vec<u8> = wide.into_iter().flat_map(|w| w.to_le_bytes()).collect();
+        let val = RegValue {
+            bytes,
+            vtype: RegType::REG_EXPAND_SZ,
+        };
+        env.set_raw_value("Path", &val)?;
+    } else {
+        env.set_value("Path", &new_path)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 pub fn add_dir_to_user_path(dir: &Path) -> Result<bool> {
     use winreg::enums::*;
     use winreg::RegKey;
@@ -480,6 +515,10 @@ pub fn add_dir_to_user_path(dir: &Path) -> Result<bool> {
     let dir_str = dir.to_string_lossy().trim_end_matches('\\').to_string();
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let (env, _) = hkcu.create_subkey("Environment")?;
+    let was_expand = env
+        .get_raw_value("Path")
+        .map(|rv| rv.vtype == RegType::REG_EXPAND_SZ)
+        .unwrap_or(false);
     let current: String = env.get_value("Path").unwrap_or_default();
 
     let exists = current
@@ -496,7 +535,7 @@ pub fn add_dir_to_user_path(dir: &Path) -> Result<bool> {
     } else {
         format!("{current};{dir_str}")
     };
-    env.set_value("Path", &updated)?;
+    write_user_path_preserving_type(&env, &updated, was_expand)?;
     Ok(true)
 }
 
@@ -515,6 +554,10 @@ pub fn remove_dir_from_user_path(dir: &Path) -> Result<bool> {
     let Ok(env) = hkcu.open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE) else {
         return Ok(false);
     };
+    let was_expand = env
+        .get_raw_value("Path")
+        .map(|rv| rv.vtype == RegType::REG_EXPAND_SZ)
+        .unwrap_or(false);
     let current: String = env.get_value("Path").unwrap_or_default();
     let parts: Vec<&str> = current
         .split(';')
@@ -529,7 +572,7 @@ pub fn remove_dir_from_user_path(dir: &Path) -> Result<bool> {
     if filtered.len() == parts.len() {
         return Ok(false);
     }
-    env.set_value("Path", &filtered.join(";"))?;
+    write_user_path_preserving_type(&env, &filtered.join(";"), was_expand)?;
     Ok(true)
 }
 
@@ -719,7 +762,7 @@ pub async fn run_interactive_wizard(exe_path: &Path, config_path: Option<&Path>)
             let p = p.trim().trim_matches('"');
             if !p.is_empty() {
                 let pb = PathBuf::from(p);
-                let backup = create_backup_if_exists(&pb)?;
+                let backup = create_backup_if_exists(&pb, false)?;
                 match install_mcp_json(&pb, "mcpServers", false, &exe_canon) {
                     Ok(()) => {
                         println!("  [OK] Installed holy-render into {}", pb.display());

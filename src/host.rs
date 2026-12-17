@@ -1,7 +1,9 @@
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -10,7 +12,10 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::cas::{compress_bytes_zstd, hash_file, CasStore, StreamingBlobReceiver};
+use crate::cas::{
+    hash_file, sanitize_filename, sanitize_id, sanitize_relative_path, CasStore,
+    StreamingBlobReceiver, BLOB_STREAM_CHUNK_SIZE,
+};
 use crate::config::{cas_dir, work_dir, HostConfig, PROTOCOL_VERSION};
 use crate::crypto::{
     compute_client_proof, compute_host_proof, constant_time_eq, derive_session_keys,
@@ -20,9 +25,13 @@ use crate::dashboard::{start_dashboard_server, DashboardHub, DashboardNode};
 use crate::discovery::{run_discovery_responder, HostAnnounceProvider};
 use crate::engines::blender::probe_blend;
 use crate::engines::execute_task_locally;
+use crate::engines::ffmpeg::probe_video;
 use crate::engines::provision::{detect_all_engines, ensure_engine, find_best_engine};
 use crate::hardware::NodeHardware;
-use crate::protocol::{EngineInstall, HandshakeMsg, TaskArtifact, TaskDispatch, WireMsg};
+use crate::protocol::{
+    bincode_deserialize_bounded, bincode_serialize, EngineInstall, HandshakeMsg, TaskDispatch,
+    TaskPayload, WireMsg, MAX_HANDSHAKE_BYTES,
+};
 
 pub struct RunningHost {
     pub host_id: String,
@@ -55,10 +64,10 @@ pub async fn start_host_daemon(opts: HostRuntimeOptions) -> Result<RunningHost> 
     let cas_root = opts.cas_root.unwrap_or_else(cas_dir);
     let work_root = opts.work_root.unwrap_or_else(work_dir);
     std::fs::create_dir_all(&work_root)?;
-    let cas = Arc::new(CasStore::new(
-        cas_root,
-        config.cas_limit_gb.saturating_mul(1024 * 1024 * 1024),
-    )?);
+    let cas_limit = config.cas_limit_gb.saturating_mul(1024 * 1024 * 1024);
+    let cas = Arc::new(
+        tokio::task::spawn_blocking(move || CasStore::new(cas_root, cas_limit)).await??,
+    );
 
     let tcp_listener = TcpListener::bind(("0.0.0.0", config.cluster.tcp_port))
         .await
@@ -66,8 +75,8 @@ pub async fn start_host_daemon(opts: HostRuntimeOptions) -> Result<RunningHost> 
     let tcp_addr = tcp_listener.local_addr()?;
     config.cluster.tcp_port = tcp_addr.port();
 
-    let hw = NodeHardware::probe();
-    let engines = detect_all_engines();
+    let hw = tokio::task::spawn_blocking(NodeHardware::probe).await?;
+    let engines = tokio::task::spawn_blocking(detect_all_engines).await?;
     let hw_shared = Arc::new(RwLock::new(hw.clone()));
     let engines_shared = Arc::new(RwLock::new(engines.clone()));
 
@@ -81,11 +90,15 @@ pub async fn start_host_daemon(opts: HostRuntimeOptions) -> Result<RunningHost> 
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    // Optional embedded Web Dashboard
+    // Optional embedded Web Dashboard (localhost-only by default; opt-in LAN via dashboard_bind_lan)
     let dashboard_addr = if opts.enable_dashboard {
-        let (addr, _handle) =
-            start_dashboard_server(Arc::clone(&hub), config.dashboard_port, shutdown_rx.clone())
-                .await?;
+        let (addr, _handle) = start_dashboard_server(
+            Arc::clone(&hub),
+            config.dashboard_port,
+            config.dashboard_bind_lan,
+            shutdown_rx.clone(),
+        )
+        .await?;
         config.dashboard_port = addr.port();
         Some(addr)
     } else {
@@ -110,7 +123,7 @@ pub async fn start_host_daemon(opts: HostRuntimeOptions) -> Result<RunningHost> 
         });
     }
 
-    // Periodic telemetry refresh task (updates CPU/RAM/CAS on dashboard every 3s)
+    // Periodic telemetry refresh (uses O(1) cas.total_bytes() — zero WalkDir overhead!)
     {
         let hub_t = Arc::clone(&hub);
         let hw_t = Arc::clone(&hw_shared);
@@ -144,7 +157,6 @@ pub async fn start_host_daemon(opts: HostRuntimeOptions) -> Result<RunningHost> 
     ))
     .await;
 
-    // Accept loop
     let shared_ctx = Arc::new(HostSharedCtx {
         host_id: host_id.clone(),
         config: config.clone(),
@@ -210,11 +222,11 @@ async fn handle_client_connection(
     let auth_key = ctx.config.cluster.auth_key()?;
     let (mut rd, mut wr) = stream.into_split();
 
-    // 1. Mutual BLAKE3-HMAC handshake
+    // 1. Bounded pre-auth mutual BLAKE3-HMAC handshake
     let hello_raw = tokio::time::timeout(Duration::from_secs(5), read_plain_frame(&mut rd))
         .await
         .context("Handshake ClientHello timeout")??;
-    let hello: HandshakeMsg = bincode::deserialize(&hello_raw)?;
+    let hello: HandshakeMsg = bincode_deserialize_bounded(&hello_raw, MAX_HANDSHAKE_BYTES)?;
 
     let (client_nonce, client_id, client_hw) = match hello {
         HandshakeMsg::ClientHello {
@@ -226,16 +238,18 @@ async fn handle_client_connection(
         } => {
             if protocol_version != PROTOCOL_VERSION {
                 let rej = HandshakeMsg::AuthRejected {
-                    reason: format!("Protocol mismatch: host={PROTOCOL_VERSION}, client={protocol_version}"),
+                    reason: format!(
+                        "Protocol mismatch: host={PROTOCOL_VERSION}, client={protocol_version}"
+                    ),
                 };
-                let _ = write_plain_frame(&mut wr, &bincode::serialize(&rej)?).await;
+                let _ = write_plain_frame(&mut wr, &bincode_serialize(&rej)?).await;
                 bail!("Protocol version mismatch from {peer}");
             }
             if cluster_id != ctx.config.cluster.cluster_id {
                 let rej = HandshakeMsg::AuthRejected {
                     reason: "Cluster ID mismatch".to_string(),
                 };
-                let _ = write_plain_frame(&mut wr, &bincode::serialize(&rej)?).await;
+                let _ = write_plain_frame(&mut wr, &bincode_serialize(&rej)?).await;
                 bail!("Cluster ID mismatch from {peer}");
             }
             (client_nonce, client_id, client_hardware)
@@ -261,12 +275,12 @@ async fn handle_client_connection(
         dashboard_port: ctx.config.dashboard_port,
         engines: engines_now,
     };
-    write_plain_frame(&mut wr, &bincode::serialize(&challenge)?).await?;
+    write_plain_frame(&mut wr, &bincode_serialize(&challenge)?).await?;
 
     let auth_raw = tokio::time::timeout(Duration::from_secs(5), read_plain_frame(&mut rd))
         .await
         .context("Handshake ClientAuth timeout")??;
-    match bincode::deserialize::<HandshakeMsg>(&auth_raw)? {
+    match bincode_deserialize_bounded::<HandshakeMsg>(&auth_raw, MAX_HANDSHAKE_BYTES)? {
         HandshakeMsg::ClientAuth { client_proof } => {
             let expected = compute_client_proof(
                 &auth_key,
@@ -278,20 +292,19 @@ async fn handle_client_connection(
                 let rej = HandshakeMsg::AuthRejected {
                     reason: "Invalid cluster authentication token".to_string(),
                 };
-                let _ = write_plain_frame(&mut wr, &bincode::serialize(&rej)?).await;
+                let _ = write_plain_frame(&mut wr, &bincode_serialize(&rej)?).await;
                 bail!("Invalid client auth proof from {peer}");
             }
         }
         _ => bail!("Expected ClientAuth from {peer}"),
     }
 
-    write_plain_frame(&mut wr, &bincode::serialize(&HandshakeMsg::AuthAccepted)?).await?;
+    write_plain_frame(&mut wr, &bincode_serialize(&HandshakeMsg::AuthAccepted)?).await?;
 
     let (c2h_key, h2c_key) = derive_session_keys(&auth_key, &client_nonce, &host_nonce);
     let mut enc_reader = EncryptedReader::new(rd, &c2h_key);
     let enc_writer = EncryptedWriter::new(wr, &h2c_key);
 
-    // Register connected client on Dashboard
     ctx.hub
         .upsert_node(DashboardNode::from_hw(
             client_id.clone(),
@@ -307,7 +320,6 @@ async fn handle_client_connection(
         ))
         .await;
 
-    // Dedicated writer task so task executions can stream progress & results concurrently
     let (out_tx, mut out_rx) = mpsc::channel::<WireMsg>(128);
     let writer_handle = tokio::spawn(async move {
         let mut w = enc_writer;
@@ -318,8 +330,9 @@ async fn handle_client_connection(
         }
     });
 
-    // Track in-flight streaming blobs & running tasks for cancellation
-    let mut blob_receivers: HashMap<String, StreamingBlobReceiver> = HashMap::new();
+    // Track in-flight streaming blobs behind StdMutex so all disk decompression runs on spawn_blocking!
+    let mut blob_receivers: HashMap<String, Arc<StdMutex<Option<StreamingBlobReceiver>>>> =
+        HashMap::new();
     let active_cancels: Arc<Mutex<HashMap<(String, u64), oneshot::Sender<()>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
@@ -343,13 +356,34 @@ async fn handle_client_connection(
                     .await;
             }
             WireMsg::CheckBlobs { hashes } => {
-                let missing = ctx.cas.missing_hashes(&hashes);
-                let _ = out_tx.send(WireMsg::MissingBlobs { missing }).await;
+                let cas = Arc::clone(&ctx.cas);
+                let tx_c = out_tx.clone();
+                tokio::spawn(async move {
+                    let missing = tokio::task::spawn_blocking(move || cas.missing_hashes(&hashes))
+                        .await
+                        .unwrap_or_default();
+                    let _ = tx_c.send(WireMsg::MissingBlobs { missing }).await;
+                });
             }
-            WireMsg::BlobStart { blake3, .. } => {
-                match StreamingBlobReceiver::start((*ctx.cas).clone(), blake3.clone()) {
-                    Ok(rec) => {
-                        blob_receivers.insert(blake3, rec);
+            WireMsg::BlobStart { blake3, raw_size } => {
+                let cas = (*ctx.cas).clone();
+                let hash_c = blake3.clone();
+                match tokio::task::spawn_blocking(move || {
+                    StreamingBlobReceiver::start(cas, hash_c, raw_size)
+                })
+                .await
+                {
+                    Ok(Ok(rec)) => {
+                        blob_receivers.insert(blake3, Arc::new(StdMutex::new(Some(rec))));
+                    }
+                    Ok(Err(e)) => {
+                        let _ = out_tx
+                            .send(WireMsg::BlobAck {
+                                blake3,
+                                ok: false,
+                                error: Some(e.to_string()),
+                            })
+                            .await;
                     }
                     Err(e) => {
                         let _ = out_tx
@@ -367,42 +401,70 @@ async fn handle_client_connection(
                 zstd_chunk,
                 is_last,
             } => {
-                let write_res = match blob_receivers.get_mut(&blake3) {
-                    Some(rec) => rec.write_zstd_chunk(&zstd_chunk),
-                    None => Err(anyhow::anyhow!("No active BlobStart for {blake3}")),
+                let rec_arc = if is_last {
+                    blob_receivers.remove(&blake3)
+                } else {
+                    blob_receivers.get(&blake3).cloned()
                 };
 
-                if let Err(e) = write_res {
-                    blob_receivers.remove(&blake3);
+                let Some(rec_arc) = rec_arc else {
                     let _ = out_tx
                         .send(WireMsg::BlobAck {
                             blake3,
                             ok: false,
-                            error: Some(e.to_string()),
+                            error: Some("No active BlobStart for hash".into()),
                         })
                         .await;
-                } else if is_last {
-                    if let Some(rec) = blob_receivers.remove(&blake3) {
-                        match rec.finish() {
-                            Ok(_) => {
-                                let _ = out_tx
-                                    .send(WireMsg::BlobAck {
-                                        blake3,
-                                        ok: true,
-                                        error: None,
-                                    })
-                                    .await;
-                            }
-                            Err(e) => {
-                                let _ = out_tx
-                                    .send(WireMsg::BlobAck {
-                                        blake3,
-                                        ok: false,
-                                        error: Some(e.to_string()),
-                                    })
-                                    .await;
-                            }
+                    continue;
+                };
+
+                let res = tokio::task::spawn_blocking(move || -> Result<()> {
+                    let mut guard = rec_arc.lock().expect("blob receiver lock poisoned");
+                    if let Some(ref mut rec) = *guard {
+                        rec.write_zstd_chunk(&zstd_chunk)?;
+                    } else {
+                        bail!("Blob receiver already finished");
+                    }
+                    if is_last {
+                        if let Some(rec) = guard.take() {
+                            rec.finish()?;
                         }
+                    }
+                    Ok(())
+                })
+                .await;
+
+                match res {
+                    Ok(Ok(())) => {
+                        if is_last {
+                            let _ = out_tx
+                                .send(WireMsg::BlobAck {
+                                    blake3,
+                                    ok: true,
+                                    error: None,
+                                })
+                                .await;
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        blob_receivers.remove(&blake3);
+                        let _ = out_tx
+                            .send(WireMsg::BlobAck {
+                                blake3,
+                                ok: false,
+                                error: Some(e.to_string()),
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        blob_receivers.remove(&blake3);
+                        let _ = out_tx
+                            .send(WireMsg::BlobAck {
+                                blake3,
+                                ok: false,
+                                error: Some(e.to_string()),
+                            })
+                            .await;
                     }
                 }
             }
@@ -411,31 +473,38 @@ async fn handle_client_connection(
                 desired_version,
                 allow_download,
             } => {
-                let allowed = allow_download && ctx.config.auto_provision_engines;
-                let res = ensure_engine(&kind, desired_version.as_deref(), allowed).await;
-                match res {
-                    Ok(inst) => {
-                        let all = detect_all_engines();
-                        *ctx.engines.write().await = all.clone();
-                        ctx.hub.set_engines(all).await;
-                        let _ = out_tx
-                            .send(WireMsg::EnsureEngineResult {
-                                ok: true,
-                                install: Some(inst),
-                                error: None,
-                            })
-                            .await;
+                // Spawn off reader loop so downloading Blender never freezes Ping/CancelTask!
+                let ctx_e = Arc::clone(&ctx);
+                let tx_e = out_tx.clone();
+                tokio::spawn(async move {
+                    let allowed = allow_download && ctx_e.config.auto_provision_engines;
+                    let res = ensure_engine(&kind, desired_version.as_deref(), allowed).await;
+                    match res {
+                        Ok(inst) => {
+                            let all = tokio::task::spawn_blocking(detect_all_engines)
+                                .await
+                                .unwrap_or_default();
+                            *ctx_e.engines.write().await = all.clone();
+                            ctx_e.hub.set_engines(all).await;
+                            let _ = tx_e
+                                .send(WireMsg::EnsureEngineResult {
+                                    ok: true,
+                                    install: Some(inst),
+                                    error: None,
+                                })
+                                .await;
+                        }
+                        Err(e) => {
+                            let _ = tx_e
+                                .send(WireMsg::EnsureEngineResult {
+                                    ok: false,
+                                    install: None,
+                                    error: Some(e.to_string()),
+                                })
+                                .await;
+                        }
                     }
-                    Err(e) => {
-                        let _ = out_tx
-                            .send(WireMsg::EnsureEngineResult {
-                                ok: false,
-                                install: None,
-                                error: Some(e.to_string()),
-                            })
-                            .await;
-                    }
-                }
+                });
             }
             WireMsg::ProbeBlend {
                 job_id,
@@ -446,19 +515,28 @@ async fn handle_client_connection(
                 let tx_p = out_tx.clone();
                 tokio::spawn(async move {
                     let res: Result<String> = async {
+                        let safe_jid = sanitize_id(&job_id)?;
+                        let safe_rel = sanitize_relative_path(&blend_rel_path)?;
                         let engine = ensure_engine(
                             "blender",
                             None,
                             ctx_p.config.auto_provision_engines,
                         )
                         .await?;
-                        let ws = ctx_p.work_root.join(format!("probe-{job_id}"));
-                        ctx_p.cas.materialize_manifest(&manifest, &ws)?;
-                        let probe =
-                            probe_blend(std::path::Path::new(&engine.executable), &ws.join(&blend_rel_path))
-                                .await?;
-                        let _ = std::fs::remove_dir_all(&ws);
-                        Ok(serde_json::to_string(&probe)?)
+                        let ws = ctx_p.work_root.join(format!("probe-blend-{safe_jid}"));
+                        let cas = Arc::clone(&ctx_p.cas);
+                        let ws_c = ws.clone();
+                        tokio::task::spawn_blocking(move || {
+                            cas.materialize_manifest(&manifest, &ws_c, true)
+                        })
+                        .await??;
+                        let probe = probe_blend(
+                            std::path::Path::new(&engine.executable),
+                            &ws.join(&safe_rel),
+                        )
+                        .await;
+                        let _ = tokio::fs::remove_dir_all(&ws).await;
+                        Ok(serde_json::to_string(&probe?)?)
                     }
                     .await;
 
@@ -469,6 +547,55 @@ async fn handle_client_connection(
                             error: None,
                         },
                         Err(e) => WireMsg::ProbeBlendResult {
+                            ok: false,
+                            probe_json: None,
+                            error: Some(e.to_string()),
+                        },
+                    };
+                    let _ = tx_p.send(msg).await;
+                });
+            }
+            WireMsg::ProbeVideo {
+                job_id,
+                input_rel_path,
+                manifest,
+            } => {
+                let ctx_p = Arc::clone(&ctx);
+                let tx_p = out_tx.clone();
+                tokio::spawn(async move {
+                    let res: Result<String> = async {
+                        let safe_jid = sanitize_id(&job_id)?;
+                        let safe_rel = sanitize_relative_path(&input_rel_path)?;
+                        let engine = ensure_engine(
+                            "ffmpeg",
+                            None,
+                            ctx_p.config.auto_provision_engines,
+                        )
+                        .await?;
+                        let ws = ctx_p.work_root.join(format!("probe-video-{safe_jid}"));
+                        let cas = Arc::clone(&ctx_p.cas);
+                        let ws_c = ws.clone();
+                        tokio::task::spawn_blocking(move || {
+                            cas.materialize_manifest(&manifest, &ws_c, true)
+                        })
+                        .await??;
+                        let probe = probe_video(
+                            std::path::Path::new(&engine.executable),
+                            &ws.join(&safe_rel),
+                        )
+                        .await;
+                        let _ = tokio::fs::remove_dir_all(&ws).await;
+                        Ok(serde_json::to_string(&probe?)?)
+                    }
+                    .await;
+
+                    let msg = match res {
+                        Ok(json) => WireMsg::ProbeVideoResult {
+                            ok: true,
+                            probe_json: Some(json),
+                            error: None,
+                        },
+                        Err(e) => WireMsg::ProbeVideoResult {
                             ok: false,
                             probe_json: None,
                             error: Some(e.to_string()),
@@ -509,7 +636,6 @@ async fn handle_client_connection(
         }
     }
 
-    // Cancel any tasks still running for disconnected client
     for (_, tx) in active_cancels.lock().await.drain() {
         let _ = tx.send(());
     }
@@ -532,13 +658,45 @@ async fn run_dispatched_task(
 ) {
     let t0 = Instant::now();
     let host_name = ctx.hw.read().await.hostname.clone();
+
+    // Strict input boundary validation BEFORE creating any directory or invoking any engine!
+    let validation_res: Result<(String, String)> = (|| {
+        let jid = sanitize_id(&dispatch.job_id)?.to_string();
+        let tid = sanitize_id(&dispatch.task_id)?.to_string();
+        if matches!(dispatch.payload, TaskPayload::CustomCommand { .. })
+            && !ctx.config.allow_custom_commands
+        {
+            bail!("CustomCommand execution is disabled by host policy (allow_custom_commands = false)");
+        }
+        Ok((jid, tid))
+    })();
+
+    let (safe_jid, safe_tid) = match validation_res {
+        Ok(v) => v,
+        Err(e) => {
+            active_cancels
+                .lock()
+                .await
+                .remove(&(dispatch.task_id.clone(), dispatch.attempt_id));
+            let _ = out_tx
+                .send(WireMsg::TaskFailed {
+                    job_id: dispatch.job_id,
+                    task_id: dispatch.task_id,
+                    attempt_id: dispatch.attempt_id,
+                    error: e.to_string(),
+                })
+                .await;
+            return;
+        }
+    };
+
     ctx.hub
         .record_task_state(
-            &dispatch.job_id,
+            &safe_jid,
             &dispatch.engine_kind,
             &dispatch.job_label,
             dispatch.total_tasks_in_job,
-            &dispatch.task_id,
+            &safe_tid,
             &dispatch.label,
             "running",
             Some(host_name.clone()),
@@ -548,32 +706,45 @@ async fn run_dispatched_task(
 
     let job_dir = ctx
         .work_root
-        .join(format!("task-{}-{}", dispatch.task_id, dispatch.attempt_id));
+        .join(format!("task-{safe_jid}-{safe_tid}-{}", dispatch.attempt_id));
     let ws_dir = job_dir.join("ws");
     let out_dir = job_dir.join("out");
 
-    let run_res: Result<(String, Vec<TaskArtifact>, Option<Vec<u8>>)> = async {
-        ctx.cas.materialize_manifest(&dispatch.manifest, &ws_dir)?;
+    // CustomCommand scripts may mutate files in place; copy them instead of hardlinking CAS blobs!
+    let allow_hardlink = !matches!(dispatch.payload, TaskPayload::CustomCommand { .. });
+
+    let run_res: Result<(String, Vec<String>, Option<Vec<u8>>)> = async {
+        let cas = Arc::clone(&ctx.cas);
+        let manifest = dispatch.manifest.clone();
+        let ws_c = ws_dir.clone();
+        tokio::task::spawn_blocking(move || cas.materialize_manifest(&manifest, &ws_c, allow_hardlink))
+            .await??;
+
         let engine_install = if dispatch.engine_kind == "custom" {
             None
         } else {
-            find_best_engine(
-                &dispatch.engine_kind,
-                dispatch.required_engine_version.as_deref(),
-            )
-            .or(Some(
-                ensure_engine(
-                    &dispatch.engine_kind,
-                    dispatch.required_engine_version.as_deref(),
-                    ctx.config.auto_provision_engines,
-                )
-                .await?,
-            ))
+            let existing = {
+                let kind_c = dispatch.engine_kind.clone();
+                let ver_c = dispatch.required_engine_version.clone();
+                tokio::task::spawn_blocking(move || find_best_engine(&kind_c, ver_c.as_deref()))
+                    .await?
+            };
+            match existing {
+                Some(e) => Some(e),
+                None => Some(
+                    ensure_engine(
+                        &dispatch.engine_kind,
+                        dispatch.required_engine_version.as_deref(),
+                        ctx.config.auto_provision_engines,
+                    )
+                    .await?,
+                ),
+            }
         };
 
         let tx_prog = out_tx.clone();
-        let jid = dispatch.job_id.clone();
-        let tid = dispatch.task_id.clone();
+        let jid_p = safe_jid.clone();
+        let tid_p = safe_tid.clone();
         let aid = dispatch.attempt_id;
         let local_res = execute_task_locally(
             &dispatch.payload,
@@ -583,8 +754,8 @@ async fn run_dispatched_task(
             cancel_rx,
             move |pct, detail| {
                 let _ = tx_prog.try_send(WireMsg::TaskProgress {
-                    job_id: jid.clone(),
-                    task_id: tid.clone(),
+                    job_id: jid_p.clone(),
+                    task_id: tid_p.clone(),
                     attempt_id: aid,
                     percent: pct,
                     detail,
@@ -593,37 +764,108 @@ async fn run_dispatched_task(
         )
         .await?;
 
-        let mut artifacts = Vec::new();
+        let mut artifact_names = Vec::new();
         let mut preview_png: Option<Vec<u8>> = None;
 
+        // Stream each rendered artifact back to client in 2 MiB zstd chunks!
+        // Supports arbitrary 4K/8K 32-bit EXR files with constant memory and zero 64 MiB frame errors.
         for file_path in &local_res.output_files {
-            let raw = std::fs::read(file_path)?;
-            let (h, raw_size) = hash_file(file_path)?;
-            if preview_png.is_none()
+            let raw_name = file_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("output.bin");
+            let safe_name = sanitize_filename(raw_name)?;
+
+            // Capture small PNG preview if applicable without double-reading large files
+            let meta = tokio::fs::metadata(file_path).await?;
+            let is_small_png = preview_png.is_none()
                 && file_path
                     .extension()
                     .and_then(|e| e.to_str())
                     .map(|e| e.eq_ignore_ascii_case("png"))
                     .unwrap_or(false)
-                && raw.len() <= 8 * 1024 * 1024
-            {
-                preview_png = Some(raw.clone());
+                && meta.len() <= 8 * 1024 * 1024;
+
+            let fp = file_path.clone();
+            let (blake3_hex, raw_size, maybe_preview) = tokio::task::spawn_blocking(move || -> Result<(String, u64, Option<Vec<u8>>)> {
+                if is_small_png {
+                    let bytes = std::fs::read(&fp)?;
+                    let h = blake3::hash(&bytes).to_hex().to_string();
+                    let sz = bytes.len() as u64;
+                    Ok((h, sz, Some(bytes)))
+                } else {
+                    let (h, sz) = hash_file(&fp)?;
+                    Ok((h, sz, None))
+                }
+            })
+            .await??;
+
+            if let Some(p) = maybe_preview {
+                preview_png = Some(p);
             }
-            let zstd_bytes = compress_bytes_zstd(&raw)?;
-            let filename = file_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("output.bin")
-                .to_string();
-            artifacts.push(TaskArtifact {
-                filename,
-                zstd_bytes,
-                raw_size,
-                blake3: h,
+
+            out_tx
+                .send(WireMsg::ArtifactStart {
+                    job_id: safe_jid.clone(),
+                    task_id: safe_tid.clone(),
+                    attempt_id: dispatch.attempt_id,
+                    filename: safe_name.clone(),
+                    raw_size,
+                    blake3: blake3_hex,
+                })
+                .await
+                .context("Failed to send ArtifactStart")?;
+
+            // Stream compressed 2 MiB chunks from blocking thread over bounded channel
+            let (chunk_tx, mut chunk_rx) = mpsc::channel::<Result<(Vec<u8>, bool)>>(4);
+            let fp_stream = file_path.clone();
+            let stream_task = tokio::task::spawn_blocking(move || {
+                let res: Result<()> = (|| {
+                    let mut f = File::open(&fp_stream)?;
+                    let mut buf = vec![0u8; BLOB_STREAM_CHUNK_SIZE];
+                    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3)?;
+                    loop {
+                        let n = f.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        encoder.write_all(&buf[..n])?;
+                        let comp = encoder.get_mut();
+                        if comp.len() >= BLOB_STREAM_CHUNK_SIZE {
+                            let chunk = std::mem::take(comp);
+                            if chunk_tx.blocking_send(Ok((chunk, false))).is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    let final_chunk = encoder.finish()?;
+                    let _ = chunk_tx.blocking_send(Ok((final_chunk, true)));
+                    Ok(())
+                })();
+                if let Err(e) = res {
+                    let _ = chunk_tx.blocking_send(Err(e));
+                }
             });
+
+            while let Some(item) = chunk_rx.recv().await {
+                let (zstd_chunk, is_last) = item?;
+                out_tx
+                    .send(WireMsg::ArtifactChunk {
+                        job_id: safe_jid.clone(),
+                        task_id: safe_tid.clone(),
+                        attempt_id: dispatch.attempt_id,
+                        filename: safe_name.clone(),
+                        zstd_chunk,
+                        is_last,
+                    })
+                    .await
+                    .context("Failed to send ArtifactChunk")?;
+            }
+            stream_task.await?;
+            artifact_names.push(safe_name);
         }
 
-        Ok((local_res.device_used, artifacts, preview_png))
+        Ok((local_res.device_used, artifact_names, preview_png))
     }
     .await;
 
@@ -631,22 +873,22 @@ async fn run_dispatched_task(
         .lock()
         .await
         .remove(&(dispatch.task_id.clone(), dispatch.attempt_id));
-    let _ = std::fs::remove_dir_all(&job_dir);
+    let _ = tokio::fs::remove_dir_all(&job_dir).await;
 
     match run_res {
-        Ok((device_used, artifacts, preview_png)) => {
+        Ok((device_used, artifact_filenames, preview_png)) => {
             if let Some(png) = preview_png {
                 ctx.hub
-                    .set_preview_png(&png, format!("{} ({})", dispatch.label, device_used))
+                    .set_preview_png(png, format!("{} ({})", dispatch.label, device_used))
                     .await;
             }
             ctx.hub
                 .record_task_state(
-                    &dispatch.job_id,
+                    &safe_jid,
                     &dispatch.engine_kind,
                     &dispatch.job_label,
                     dispatch.total_tasks_in_job,
-                    &dispatch.task_id,
+                    &safe_tid,
                     &dispatch.label,
                     "done",
                     Some(host_name),
@@ -655,12 +897,12 @@ async fn run_dispatched_task(
                 .await;
             let _ = out_tx
                 .send(WireMsg::TaskCompleted {
-                    job_id: dispatch.job_id,
-                    task_id: dispatch.task_id,
+                    job_id: safe_jid,
+                    task_id: safe_tid,
                     attempt_id: dispatch.attempt_id,
                     elapsed_ms: t0.elapsed().as_millis() as u64,
                     device_used,
-                    artifacts,
+                    artifact_filenames,
                 })
                 .await;
         }
@@ -673,11 +915,11 @@ async fn run_dispatched_task(
             };
             ctx.hub
                 .record_task_state(
-                    &dispatch.job_id,
+                    &safe_jid,
                     &dispatch.engine_kind,
                     &dispatch.job_label,
                     dispatch.total_tasks_in_job,
-                    &dispatch.task_id,
+                    &safe_tid,
                     &dispatch.label,
                     status,
                     Some(host_name),
@@ -686,8 +928,8 @@ async fn run_dispatched_task(
                 .await;
             let _ = out_tx
                 .send(WireMsg::TaskFailed {
-                    job_id: dispatch.job_id,
-                    task_id: dispatch.task_id,
+                    job_id: safe_jid,
+                    task_id: safe_tid,
                     attempt_id: dispatch.attempt_id,
                     error: err_s,
                 })

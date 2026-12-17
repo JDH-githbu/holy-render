@@ -19,20 +19,17 @@ fn agent_setup_install_and_clean_uninstall_preserves_existing_mcp_servers_and_co
     // Seed pre-existing configs with unrelated MCP servers & TOML comments!
     let ag_cfg = roots.home_dir.join(".gemini").join("antigravity").join("mcp_config.json");
     fs::create_dir_all(ag_cfg.parent().unwrap()).unwrap();
-    fs::write(
-        &ag_cfg,
-        serde_json::to_string_pretty(&json!({
-            "mcpServers": {
-                "existing-postgres": {
-                    "command": "npx",
-                    "args": ["-y", "@modelcontextprotocol/server-postgres"]
-                }
-            },
-            "unrelatedFlag": true
-        }))
-        .unwrap(),
-    )
+    let ag_original_content = serde_json::to_string_pretty(&json!({
+        "mcpServers": {
+            "existing-postgres": {
+                "command": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-postgres"]
+            }
+        },
+        "unrelatedFlag": true
+    }))
     .unwrap();
+    fs::write(&ag_cfg, &ag_original_content).unwrap();
 
     let vscode_cfg = roots.appdata_dir.join("Code").join("User").join("mcp.json");
     fs::create_dir_all(vscode_cfg.parent().unwrap()).unwrap();
@@ -124,6 +121,17 @@ fn agent_setup_install_and_clean_uninstall_preserves_existing_mcp_servers_and_co
         "all holy-render entries and skills must be removed"
     );
 
+    // Verify original pre-install backup was NOT overwritten during uninstall!
+    let orig_bak = std::path::PathBuf::from(format!("{}.holy-render.bak", ag_cfg.display()));
+    assert_eq!(
+        fs::read_to_string(&orig_bak).unwrap(),
+        ag_original_content,
+        "original pre-install backup must remain completely untouched after uninstall"
+    );
+    let uninstall_bak =
+        std::path::PathBuf::from(format!("{}.holy-render.uninstall.bak", ag_cfg.display()));
+    assert!(uninstall_bak.is_file());
+
     // Verify existing unrelated servers and comments survived uninstall completely intact!
     let ag_final: serde_json::Value = serde_json::from_str(&fs::read_to_string(&ag_cfg).unwrap()).unwrap();
     assert!(ag_final["mcpServers"]["existing-postgres"].is_object());
@@ -194,6 +202,12 @@ async fn mcp_jsonrpc_protocol_initialize_list_and_call() {
     ] {
         assert!(names.contains(&expected), "missing MCP tool {expected}");
     }
+    // Verify holy_render_blender exposes sync_dir for external textures/VDBs
+    let blender_tool = tools
+        .iter()
+        .find(|t| t["name"] == "holy_render_blender")
+        .unwrap();
+    assert!(blender_tool["inputSchema"]["properties"]["sync_dir"].is_object());
 
     let engines_call = handle_mcp_request(
         json!({

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::config::{DEFAULT_DASHBOARD_PORT, DEFAULT_DISCOVERY_PORT, DEFAULT_TCP_PORT};
+use crate::config::{DEFAULT_DISCOVERY_PORT, DEFAULT_TCP_PORT};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -60,21 +60,29 @@ pub enum Commands {
 
 #[derive(Debug, Args)]
 pub struct HostArgs {
-    /// TCP port for encrypted LAN worker connections
-    #[arg(long, default_value_t = DEFAULT_TCP_PORT)]
-    pub port: u16,
+    /// Override TCP port for encrypted LAN worker connections (defaults to host.json or 47920)
+    #[arg(long)]
+    pub port: Option<u16>,
 
-    /// UDP port for multi-interface LAN discovery + multicast
-    #[arg(long, default_value_t = DEFAULT_DISCOVERY_PORT)]
-    pub discovery_port: u16,
+    /// Override UDP port for multi-interface LAN discovery + multicast (defaults to host.json or 47919)
+    #[arg(long)]
+    pub discovery_port: Option<u16>,
 
-    /// Local Web Dashboard HTTP/WebSocket port
-    #[arg(long, default_value_t = DEFAULT_DASHBOARD_PORT)]
-    pub dashboard_port: u16,
+    /// Override local Web Dashboard HTTP/WebSocket port (defaults to host.json or 47921)
+    #[arg(long)]
+    pub dashboard_port: Option<u16>,
+
+    /// Bind Web Dashboard to 0.0.0.0 (LAN) instead of 127.0.0.1 (localhost-only by default for security)
+    #[arg(long)]
+    pub dashboard_lan: bool,
 
     /// Disable the embedded Web Dashboard
     #[arg(long)]
     pub no_dashboard: bool,
+
+    /// Disable TaskPayload::CustomCommand execution on this host (strict Blender/FFmpeg-only mode)
+    #[arg(long)]
+    pub no_custom_commands: bool,
 
     /// Join an existing cluster instead of creating a new one (pass another host's holy-render.cluster.json)
     #[arg(long)]
@@ -276,9 +284,54 @@ pub struct DoctorArgs {
     pub discovery_port: u16,
 }
 
+/// Flags that consume the following token as a value (so values like `--path host` are never mistaken for subcommands).
+fn flag_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--config"
+            | "--path"
+            | "-p"
+            | "--out"
+            | "-o"
+            | "--output"
+            | "--sync-dir"
+            | "--engine"
+            | "-e"
+            | "--frames"
+            | "-f"
+            | "--frame"
+            | "--split"
+            | "--local"
+            | "--samples"
+            | "--device"
+            | "--format"
+            | "--res-x"
+            | "--res-y"
+            | "--to-video"
+            | "--fps"
+            | "--codec"
+            | "--crf"
+            | "--cmd"
+            | "--preset"
+            | "--host"
+            | "--timeout"
+            | "--port"
+            | "--discovery-port"
+            | "--dashboard-port"
+            | "--join"
+            | "--export-kit"
+            | "--host-config"
+            | "--target"
+            | "--custom-json"
+            | "--version"
+            | "--start"
+    )
+}
+
 /// Normalize natural / legacy AI-agent invocations like:
 ///   holy-render.exe --connect --start render --path scene.blend --frames 1-100
 ///   holy-render.exe --conect --start render --path scene.blend
+///   holy-render.exe --connect --path host
 ///   holy-render.exe --connect
 ///   holy-render.exe --connect --status
 /// into canonical clap arguments while keeping standard subcommands untouched.
@@ -299,10 +352,30 @@ pub fn normalize_cli_args(raw: Vec<String>) -> Vec<String> {
         "mcp",
         "help",
     ];
-    let has_explicit_sub = raw
-        .iter()
-        .skip(1)
-        .any(|a| known_subs.contains(&a.as_str()));
+
+    // Only recognize a token as a subcommand when it is NOT the value of a preceding option flag!
+    let mut has_explicit_sub = false;
+    {
+        let mut idx = 1;
+        while idx < raw.len() {
+            let tok = raw[idx].as_str();
+            if tok == "--" {
+                break;
+            }
+            if tok.starts_with('-') {
+                if !tok.contains('=') && flag_takes_value(tok) {
+                    idx += 2;
+                    continue;
+                }
+                idx += 1;
+                continue;
+            }
+            if known_subs.contains(&tok) {
+                has_explicit_sub = true;
+            }
+            break;
+        }
+    }
 
     let mut out = vec![raw[0].clone()];
     let mut saw_connect_flag = false;
@@ -331,8 +404,15 @@ pub fn normalize_cli_args(raw: Vec<String>) -> Vec<String> {
                     i += 1;
                 }
             }
-            _ => {
+            other => {
                 rest.push(tok.clone());
+                if other.starts_with('-') && !other.contains('=') && flag_takes_value(other) {
+                    if i + 1 < raw.len() {
+                        rest.push(raw[i + 1].clone());
+                        i += 2;
+                        continue;
+                    }
+                }
                 i += 1;
             }
         }
@@ -352,7 +432,10 @@ pub fn normalize_cli_args(raw: Vec<String>) -> Vec<String> {
         }
         if saw_connect_flag {
             // If `--path` was passed with `--connect`, assume render!
-            if rest.iter().any(|a| a == "--path" || a == "-p") {
+            if rest
+                .iter()
+                .any(|a| a == "--path" || a == "-p" || a.starts_with("--path="))
+            {
                 out.push("render".to_string());
                 out.extend(rest);
             } else {

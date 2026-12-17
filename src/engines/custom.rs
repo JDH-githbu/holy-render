@@ -4,6 +4,7 @@ use std::process::Stdio;
 use anyhow::{bail, Context, Result};
 use tokio::sync::oneshot;
 
+use crate::cas::{sanitize_filename, sanitize_relative_path};
 use crate::engines::LocalTaskResult;
 use crate::protocol::TaskPayload;
 
@@ -25,6 +26,16 @@ pub fn preset_command_template(preset: &str) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+/// Reject dangerous shell metacharacters in substituted file paths to prevent quote-escape injection.
+fn validate_shell_safe_path(p: &Path) -> Result<String> {
+    let s = p.to_string_lossy().to_string();
+    const FORBIDDEN: &[char] = &['"', '`', '$', '\n', '\r', '\0', '|', '&', ';', '<', '>'];
+    if s.chars().any(|c| FORBIDDEN.contains(&c)) {
+        bail!("Path contains unsafe shell metacharacters: {s}");
+    }
+    Ok(s)
 }
 
 pub fn render_command_template(
@@ -73,12 +84,18 @@ where
     let input_full = if input_rel_path == "." {
         workspace_dir.to_path_buf()
     } else {
-        workspace_dir.join(input_rel_path)
+        workspace_dir.join(sanitize_relative_path(input_rel_path)?)
     };
-    let output_full = output_dir.join(output_filename);
+    let safe_out_name = sanitize_filename(output_filename)?;
+    let output_full = output_dir.join(safe_out_name);
     if let Some(parent) = output_full.parent() {
         std::fs::create_dir_all(parent)?;
     }
+
+    // Reject shell injection metacharacters in substituted paths
+    let _ = validate_shell_safe_path(&input_full)?;
+    let _ = validate_shell_safe_path(&output_full)?;
+    let _ = validate_shell_safe_path(output_dir)?;
 
     let rendered_cmd = render_command_template(
         command_template,

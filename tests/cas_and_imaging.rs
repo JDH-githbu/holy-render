@@ -3,10 +3,11 @@ use std::path::PathBuf;
 
 use exr::prelude as exr_p;
 use holy_render::cas::{
-    build_manifest_for_input, compress_bytes_zstd, sanitize_relative_path, CasStore,
-    StreamingBlobReceiver,
+    build_manifest_for_input, compress_bytes_zstd, decompress_bytes_zstd_limited,
+    sanitize_filename, sanitize_id, sanitize_relative_path, CasStore, StreamingBlobReceiver,
 };
 use holy_render::cli::normalize_cli_args;
+use holy_render::client::is_video_file_path;
 use holy_render::engines::blender::{
     compute_sample_chunks, compute_tile_grid, merge_sample_exrs, stitch_tiles, tonemap_exr_to_png,
 };
@@ -24,7 +25,7 @@ fn cas_dedup_streaming_integrity_hardlinks_and_lru_eviction() {
     let hash_a = blake3::hash(&payload_a).to_hex().to_string();
     let zstd_a = compress_bytes_zstd(&payload_a).unwrap();
 
-    let mut rec = StreamingBlobReceiver::start(store.clone(), hash_a.clone()).unwrap();
+    let mut rec = StreamingBlobReceiver::start(store.clone(), hash_a.clone(), 1500).unwrap();
     // Feed in 2 split chunks to test true streaming decompression
     let mid = zstd_a.len() / 2;
     rec.write_zstd_chunk(&zstd_a[..mid]).unwrap();
@@ -34,9 +35,24 @@ fn cas_dedup_streaming_integrity_hardlinks_and_lru_eviction() {
     assert!(store.has_blob(&hash_a));
     assert!(store.missing_hashes(&[hash_a.clone()]).is_empty());
 
+    // 1b. Zstd decompression bomb protection: 256 KiB of zeroes compresses tiny,
+    // MUST abort immediately when limit is 1024 bytes!
+    let bomb_raw = vec![0u8; 256 * 1024];
+    let bomb_zstd = compress_bytes_zstd(&bomb_raw).unwrap();
+    assert!(bomb_zstd.len() < 1024, "zeroes should compress tiny");
+    assert!(decompress_bytes_zstd_limited(&bomb_zstd, 1024).is_err());
+
+    let bomb_hash = blake3::hash(&bomb_raw).to_hex().to_string();
+    let mut bomb_rec = StreamingBlobReceiver::start(store.clone(), bomb_hash.clone(), 1024).unwrap();
+    assert!(
+        bomb_rec.write_zstd_chunk(&bomb_zstd).is_err() || bomb_rec.finish().is_err(),
+        "streaming blob receiver must reject decompression bomb exceeding declared raw_size"
+    );
+    assert!(!store.has_blob(&bomb_hash));
+
     // 2. Corrupted stream MUST fail integrity check and NOT enter CAS
     let wrong_hash = "f".repeat(64);
-    let mut bad_rec = StreamingBlobReceiver::start(store.clone(), wrong_hash.clone()).unwrap();
+    let mut bad_rec = StreamingBlobReceiver::start(store.clone(), wrong_hash.clone(), 1500).unwrap();
     bad_rec.write_zstd_chunk(&zstd_a).unwrap();
     assert!(bad_rec.finish().is_err());
     assert!(!store.has_blob(&wrong_hash));
@@ -60,14 +76,19 @@ fn cas_dedup_streaming_integrity_hardlinks_and_lru_eviction() {
     }
 
     let ws_dir = tmp.path().join("materialized_ws");
-    store.materialize_manifest(&manifest, &ws_dir).unwrap();
+    store.materialize_manifest(&manifest, &ws_dir, true).unwrap();
     assert_eq!(fs::read(ws_dir.join("scene.blend")).unwrap(), payload_a);
     assert_eq!(
         fs::read(ws_dir.join("textures").join("albedo.png")).unwrap(),
         b"texture-data"
     );
 
-    // 4. LRU eviction keeps store <= 2000 bytes after inserting another 1500-byte blob
+    // 4. Active .part-* staging files MUST NOT be deleted by LRU eviction!
+    let active_part = store.root().join("aa").join("active.part-123");
+    fs::create_dir_all(active_part.parent().unwrap()).unwrap();
+    fs::write(&active_part, vec![1u8; 500]).unwrap();
+
+    // LRU eviction keeps store <= 2000 bytes after inserting another 1500-byte blob
     std::thread::sleep(std::time::Duration::from_millis(30));
     let payload_b = vec![99u8; 1500];
     let hash_b = store.put_bytes(&payload_b, None).unwrap();
@@ -75,6 +96,10 @@ fn cas_dedup_streaming_integrity_hardlinks_and_lru_eviction() {
     assert!(freed > 0, "LRU should have evicted older blobs");
     assert!(store.total_bytes() <= 2000);
     assert!(store.has_blob(&hash_b));
+    assert!(
+        active_part.is_file(),
+        "LRU eviction must never delete active .part-* upload files"
+    );
 }
 
 #[test]
@@ -85,9 +110,20 @@ fn cas_rejects_path_traversal_attacks() {
     assert!(sanitize_relative_path("a/../../escape.txt").is_err());
     assert!(sanitize_relative_path("/etc/passwd").is_err());
     assert!(sanitize_relative_path("").is_err());
-    if cfg!(windows) {
-        assert!(sanitize_relative_path(r"C:\Windows\System32\cmd.exe").is_err());
-    }
+    assert!(sanitize_relative_path(r"C:\Windows\System32\cmd.exe").is_err());
+
+    // Strict filename & identifier sanitization
+    assert!(sanitize_filename("frame_0001.exr").is_ok());
+    assert!(sanitize_filename("../frame_0001.exr").is_err());
+    assert!(sanitize_filename("sub/frame.png").is_err());
+    assert!(sanitize_filename(r"C:\evil.png").is_err());
+    assert!(sanitize_filename("..").is_err());
+    assert!(sanitize_filename("").is_err());
+
+    assert!(sanitize_id("job-123_abc").is_ok());
+    assert!(sanitize_id("../escape").is_err());
+    assert!(sanitize_id("a/b").is_err());
+    assert!(sanitize_id("").is_err());
 }
 
 #[test]
@@ -196,13 +232,18 @@ fn blender_cycles_32bit_exr_weighted_sample_averaging_is_mathematically_exact() 
         assert!((px[3] - 1.0).abs() < 1e-4, "A mismatch: {}", px[3]);
     }
 
-    // Verify pure-Rust ACES tonemap fallback produces valid non-black PNG
+    // Verify pure-Rust ACES tonemap fallback produces valid non-black PNG AND JPEG (RGB8 without alpha error!)
     let png_out = tmp.path().join("tonemapped.png");
     tonemap_exr_to_png(&merged, &png_out).unwrap();
     let img = image::open(&png_out).unwrap().to_rgba8();
     assert_eq!(img.dimensions(), (w as u32, h as u32));
     let p0 = img.get_pixel(0, 0);
     assert!(p0[0] > 200 && p0[1] > 100 && p0[3] == 255);
+
+    let jpg_out = tmp.path().join("tonemapped.jpg");
+    tonemap_exr_to_png(&merged, &jpg_out).expect("tonemap to JPEG must convert RGBA8->RGB8 cleanly");
+    let jpg_img = image::open(&jpg_out).unwrap().to_rgb8();
+    assert_eq!(jpg_img.dimensions(), (w as u32, h as u32));
 }
 
 #[test]
@@ -255,6 +296,21 @@ fn frame_spec_and_legacy_cli_arg_normalization() {
         normalize_cli_args(args2),
         vec!["holy-render.exe", "connect", "--verify", "--json"]
     );
+
+    // `--connect --path host` MUST NOT mistake `host` (value of `--path`) for subcommand `host`!
+    let args3: Vec<String> = vec!["holy-render.exe", "--connect", "--path", "host", "--json"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        normalize_cli_args(args3),
+        vec!["holy-render.exe", "render", "--path", "host", "--json"]
+    );
+
+    // Video output path detection must NOT treat directory `render.v2` as video file
+    assert!(!is_video_file_path(std::path::Path::new(r".\render.v2")));
+    assert!(is_video_file_path(std::path::Path::new(r".\out\final.mp4")));
+    assert!(is_video_file_path(std::path::Path::new(r"video.mkv")));
 }
 
 #[test]
