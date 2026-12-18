@@ -355,3 +355,62 @@ fn ffmpeg_segment_planning_and_custom_presets_work_accurately() {
         Path::new(r"\\server\share\file.blend")
     );
 }
+
+#[test]
+fn parallel_multithreaded_zip_extraction_full_and_filtered() {
+    use holy_render::engines::provision::{extract_zip_archive, extract_zip_archive_filtered};
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let zip_path = tmp.path().join("mock_engine.zip");
+
+    {
+        let f = fs::File::create(&zip_path).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default();
+
+        zw.start_file("ffmpeg-pkg/bin/ffmpeg.exe", opts).unwrap();
+        zw.write_all(b"MZ-FAKE-FFMPEG-BINARY").unwrap();
+
+        zw.start_file("ffmpeg-pkg/bin/ffprobe.exe", opts).unwrap();
+        zw.write_all(b"MZ-FAKE-FFPROBE-BINARY").unwrap();
+
+        for i in 0..240 {
+            let name = format!("ffmpeg-pkg/doc/sub{}/manual_{i:03}.html", i % 6);
+            zw.start_file(name, opts).unwrap();
+            zw.write_all(format!("<html>doc {i}</html>").as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    // 1. Full multi-threaded extraction must restore all 242 files accurately
+    let full_dir = tmp.path().join("full_out");
+    extract_zip_archive(&zip_path, &full_dir).unwrap();
+    assert_eq!(
+        fs::read(full_dir.join("ffmpeg-pkg/bin/ffmpeg.exe")).unwrap(),
+        b"MZ-FAKE-FFMPEG-BINARY"
+    );
+    for i in 0..240 {
+        let p = full_dir.join(format!("ffmpeg-pkg/doc/sub{}/manual_{i:03}.html", i % 6));
+        assert_eq!(fs::read_to_string(p).unwrap(), format!("<html>doc {i}</html>"));
+    }
+
+    // 2. Filtered extraction (.exe only) skips all 240 HTML docs!
+    let filt_dir = tmp.path().join("filt_out");
+    extract_zip_archive_filtered(
+        &zip_path,
+        &filt_dir,
+        Some(|rel: &std::path::Path| {
+            rel.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("exe"))
+                .unwrap_or(false)
+        }),
+    )
+    .unwrap();
+    assert!(filt_dir.join("ffmpeg-pkg/bin/ffmpeg.exe").is_file());
+    assert!(filt_dir.join("ffmpeg-pkg/bin/ffprobe.exe").is_file());
+    assert!(!filt_dir.join("ffmpeg-pkg/doc").exists());
+}

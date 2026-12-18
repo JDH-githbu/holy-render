@@ -818,3 +818,122 @@ async fn e2e_fast_discovery_ignores_dead_blackhole_hints_and_host_config_keeps_p
 
     running.shutdown();
 }
+
+#[tokio::test]
+async fn e2e_parallel_http_range_download_and_fail_closed_sha256() {
+    use axum::extract::State;
+    use axum::http::{header, HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::Router;
+    use holy_render::engines::provision::download_and_verify;
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // 5 MiB deterministic payload (> 4 MiB threshold so 8-way parallel HTTP Range download triggers!)
+    let mut payload = vec![0u8; 5 * 1024 * 1024];
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8;
+    }
+    let expected_sha = hex::encode(Sha256::digest(&payload));
+
+    #[derive(Clone)]
+    struct RangeState {
+        data: Arc<Vec<u8>>,
+        range_hits: Arc<AtomicUsize>,
+    }
+
+    async fn handle_head(State(st): State<RangeState>) -> impl IntoResponse {
+        (
+            StatusCode::OK,
+            [
+                (header::ACCEPT_RANGES, "bytes".to_string()),
+                (header::CONTENT_LENGTH, st.data.len().to_string()),
+            ],
+        )
+    }
+
+    async fn handle_get(State(st): State<RangeState>, headers: HeaderMap) -> impl IntoResponse {
+        if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+            if let Some(spec) = range_hdr.strip_prefix("bytes=") {
+                if let Some((a, b)) = spec.split_once('-') {
+                    if let (Ok(start), Ok(end)) = (a.parse::<usize>(), b.parse::<usize>()) {
+                        st.range_hits.fetch_add(1, Ordering::SeqCst);
+                        let end_clamped = end.min(st.data.len() - 1);
+                        let slice = st.data[start..=end_clamped].to_vec();
+                        return (
+                            StatusCode::PARTIAL_CONTENT,
+                            [
+                                (
+                                    header::CONTENT_RANGE,
+                                    format!("bytes {start}-{end_clamped}/{}", st.data.len()),
+                                ),
+                                (header::CONTENT_LENGTH, slice.len().to_string()),
+                            ],
+                            slice,
+                        )
+                            .into_response();
+                    }
+                }
+            }
+        }
+        (StatusCode::OK, (*st.data).clone()).into_response()
+    }
+
+    let range_hits = Arc::new(AtomicUsize::new(0));
+    let state = RangeState {
+        data: Arc::new(payload.clone()),
+        range_hits: Arc::clone(&range_hits),
+    };
+
+    let app = Router::new()
+        .route("/archive.zip", get(handle_get).head(handle_head))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let url = format!("http://127.0.0.1:{}/archive.zip", addr.port());
+    let client = reqwest::Client::new();
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Fail-closed when SHA-256 is missing
+    let no_sha_dest = tmp.path().join("no_sha.zip");
+    assert!(
+        download_and_verify(&client, &url, &no_sha_dest, None)
+            .await
+            .is_err(),
+        "download_and_verify must fail closed when expected SHA-256 is missing"
+    );
+
+    // 2. Parallel 8-way Range download succeeds and verifies exact SHA-256
+    let ok_dest = tmp.path().join("ok.zip");
+    download_and_verify(&client, &url, &ok_dest, Some(&expected_sha))
+        .await
+        .expect("8-way parallel Range download must succeed");
+    assert!(
+        range_hits.load(Ordering::SeqCst) >= 8,
+        "expected >= 8 parallel HTTP Range requests, got {}",
+        range_hits.load(Ordering::SeqCst)
+    );
+    assert_eq!(fs::read(&ok_dest).unwrap(), payload);
+
+    // 3. Wrong SHA-256 MUST fail and delete the corrupted file
+    let bad_dest = tmp.path().join("bad.zip");
+    let bad_sha = "0".repeat(64);
+    assert!(
+        download_and_verify(&client, &url, &bad_dest, Some(&bad_sha))
+            .await
+            .is_err()
+    );
+    assert!(
+        !bad_dest.exists(),
+        "corrupted download failing SHA-256 must be removed immediately"
+    );
+
+    server.abort();
+}

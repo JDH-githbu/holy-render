@@ -220,7 +220,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "holy_engines",
-            "description": "List locally detected Blender/FFmpeg engines or auto-download an official portable Windows build.",
+            "description": "List locally detected Blender/FFmpeg engines or auto-download an official portable Windows build locally. NOTE: Do NOT call action='install' on a weak client laptop when a remote Host PC is connected — remote Host PCs auto-provision engines and handle remote scene probing automatically without needing local engines on the laptop.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

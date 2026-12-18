@@ -58,8 +58,11 @@ holy-render.exe render --engine ffmpeg --path "C:\video\input.mov" --out "C:\vid
 holy-render.exe render --engine custom --path "C:\proj\render.py" --frames 1-60 --out "C:\proj\out" --cmd "python {input} --frame {frame} --out {output}" --json
 ```
 
-### 5. Engine Inspection & Auto-Provisioning
-If a host lacks Blender or FFmpeg, Holy Render can auto-download matching portable builds:
+### 5. Engine Inspection & Auto-Provisioning (IMPORTANT FOR WEAK LAPTOPS!)
+**DO NOT run `engines install blender` or `engines install ffmpeg` on a weak client laptop unless the user explicitly asks to install them locally!**
+When connected to a paired powerful Host PC, the Host PC automatically provisions and executes Blender/FFmpeg remotely (including remote `.blend` and video probing) — **0 local engines are needed on the weak laptop**, so you can call `render` immediately!
+
+Only use manual engine install when setting up a Host PC or if explicitly requested:
 ```powershell
 holy-render.exe engines list --json
 holy-render.exe engines install blender --version 4.3 --json

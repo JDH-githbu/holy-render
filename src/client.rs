@@ -949,43 +949,37 @@ pub async fn run_distributed_render(
         }),
     );
 
-    // 4. Remote probing when client lacks local Blender/FFmpeg + ensure engines on remote hosts
-    if engine_kind == EngineKind::Blender && blend_probe.is_none() {
-        if let Some(first_remote) = remote_sessions.first() {
-            if let Ok(p) = first_remote
-                .probe_blend(&job_id, &entry_rel_path, manifest.clone())
-                .await
-            {
-                required_engine_version = Some(p.blender_version.clone());
-                blend_probe = Some(p);
-            }
-        }
-    }
-
+    // 4. Ensure engines on all remote hosts IN PARALLEL first (so remote ProbeBlend never hits its 60s timeout during a first-time download!)
     let mut ready_remotes: HashMap<String, Arc<RemoteHostSession>> = HashMap::new();
     let mut workers: Vec<WorkerDescriptor> = Vec::new();
 
-    for sess in &remote_sessions {
-        let ok = if engine_kind == EngineKind::Custom {
-            true
-        } else {
-            sess.ensure_engine(
-                engine_kind.as_str(),
-                required_engine_version.clone(),
-                opts.auto_provision,
-            )
-            .await
-            .is_ok()
-        };
-        if ok {
-            let wid = format!("host:{}", sess.host.host_id);
-            workers.push(WorkerDescriptor {
-                id: wid.clone(),
-                name: sess.host.hostname.clone(),
-                role: "host".to_string(),
-                compute_score: sess.host.hardware.compute_score,
-            });
-            ready_remotes.insert(wid, Arc::clone(sess));
+    if !remote_sessions.is_empty() {
+        let mut eng_tasks = Vec::new();
+        for sess in &remote_sessions {
+            let s = Arc::clone(sess);
+            let ek = engine_kind.clone();
+            let req_ver = required_engine_version.clone();
+            let auto_p = opts.auto_provision;
+            eng_tasks.push(tokio::spawn(async move {
+                let ok = if ek == EngineKind::Custom {
+                    true
+                } else {
+                    s.ensure_engine(ek.as_str(), req_ver, auto_p).await.is_ok()
+                };
+                (s, ok)
+            }));
+        }
+        for et in eng_tasks {
+            if let Ok((sess, true)) = et.await {
+                let wid = format!("host:{}", sess.host.host_id);
+                workers.push(WorkerDescriptor {
+                    id: wid.clone(),
+                    name: sess.host.hostname.clone(),
+                    role: "host".to_string(),
+                    compute_score: sess.host.hardware.compute_score,
+                });
+                ready_remotes.insert(wid, sess);
+            }
         }
     }
 
@@ -995,6 +989,19 @@ pub async fn run_distributed_render(
             "No remote Holy Render host could provision the '{}' engine (--require-remote is set).",
             engine_kind.as_str()
         );
+    }
+
+    // Remote scene probe once Host Blender is ready (used when weak laptop has no local Blender)
+    if engine_kind == EngineKind::Blender && blend_probe.is_none() {
+        if let Some(first_remote) = ready_remotes.values().next() {
+            if let Ok(p) = first_remote
+                .probe_blend(&job_id, &entry_rel_path, manifest.clone())
+                .await
+            {
+                required_engine_version = Some(p.blender_version.clone());
+                blend_probe = Some(p);
+            }
+        }
     }
 
     let mut final_local_engine = local_engine;
