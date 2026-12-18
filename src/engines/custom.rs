@@ -19,12 +19,10 @@ pub fn preset_command_template(preset: &str) -> Option<&'static str> {
             Some(r#"Commandline -render "{input}" -frame {start} {end} -oimage "{output}""#)
         }
         "maya" => Some(r#"Render -s {start} -e {end} -rd "{output_dir}" "{input}""#),
-        "houdini" | "hrender" => {
-            Some(r#"hrender -e -f {start} {end} -o "{output}" "{input}""#)
-        }
-        "hyperframes" => {
-            Some(r#"npx --yes hyperframes render "{input}" --gpu --quality looks --output "{output}""#)
-        }
+        "houdini" | "hrender" => Some(r#"hrender -e -f {start} {end} -o "{output}" "{input}""#),
+        "hyperframes" => Some(
+            r#"npx --yes hyperframes render "{input}" --gpu --quality looks --output "{output}""#,
+        ),
         _ => None,
     }
 }
@@ -56,7 +54,10 @@ fn build_augmented_path() -> Option<std::ffi::OsString> {
 fn validate_shell_safe_path(p: &Path) -> Result<String> {
     let s = p.to_string_lossy().to_string();
     const FORBIDDEN: &[char] = &['"', '`', '$', '\n', '\r', '\0', '|', '&', ';', '<', '>'];
-    if s.chars().any(|c| FORBIDDEN.contains(&c)) {
+    if s.chars().any(|c| FORBIDDEN.contains(&c))
+        || s.contains('\'')
+        || (cfg!(windows) && s.contains(['%', '^']))
+    {
         bail!("Path contains unsafe shell metacharacters: {s}");
     }
     Ok(s)
@@ -105,6 +106,11 @@ where
         bail!("Non-Custom payload passed to execute_custom_task");
     };
 
+    // Commands run with the workspace as their current directory. Relative staging paths
+    // would otherwise resolve against that directory a second time.
+    let workspace = crate::config::clean_canonical_path(workspace_dir);
+    let output = crate::config::clean_canonical_path(output_dir);
+    let (workspace_dir, output_dir) = (workspace.as_path(), output.as_path());
     let input_full = if input_rel_path == "." {
         workspace_dir.to_path_buf()
     } else {
@@ -130,14 +136,15 @@ where
         *frame_end,
     );
 
-    let mut cmd = if cfg!(windows) {
+    #[cfg(windows)]
+    let mut cmd = {
         let mut c = tokio::process::Command::new("cmd");
-        #[cfg(windows)]
-        {
-            c.arg("/S").arg("/C").raw_arg(format!("\"{rendered_cmd}\""));
-        }
+        c.args(["/D", "/V:OFF", "/S", "/C"])
+            .raw_arg(format!("\"{rendered_cmd}\""));
         c
-    } else {
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
         let mut c = tokio::process::Command::new("sh");
         c.arg("-c").arg(&rendered_cmd);
         c
@@ -154,7 +161,7 @@ where
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    if let Some(aug_path) = build_augmented_path() {
+    if let Some(aug_path) = tokio::task::spawn_blocking(build_augmented_path).await? {
         cmd.env("PATH", aug_path);
     }
 
@@ -168,22 +175,18 @@ where
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    let out_task = tokio::spawn(async move {
+    // Drain both pipes even after reaching the diagnostic limit.
+    async fn read_log<R: tokio::io::AsyncRead + Unpin>(stream: Option<R>) -> String {
         use tokio::io::AsyncReadExt;
-        let mut s = String::new();
-        if let Some(mut so) = stdout {
-            let _ = so.read_to_string(&mut s).await;
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stream {
+            let _ = (&mut pipe).take(16 * 1024).read_to_end(&mut buf).await;
+            let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
         }
-        s
-    });
-    let err_task = tokio::spawn(async move {
-        use tokio::io::AsyncReadExt;
-        let mut s = String::new();
-        if let Some(mut se) = stderr {
-            let _ = se.read_to_string(&mut s).await;
-        }
-        s
-    });
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+    let out_task = tokio::spawn(read_log(stdout));
+    let err_task = tokio::spawn(read_log(stderr));
 
     tokio::select! {
         _ = &mut cancel_rx => {
@@ -207,7 +210,7 @@ where
 
     // Collect either the explicit expected output file or any files created in output_dir
     let mut files: Vec<PathBuf> = Vec::new();
-    if output_full.is_file() {
+    if output_full.is_file() && !output_full.is_symlink() {
         files.push(output_full);
     } else {
         for entry in walkdir::WalkDir::new(output_dir).into_iter().flatten() {

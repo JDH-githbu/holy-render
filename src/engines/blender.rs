@@ -14,7 +14,8 @@ use crate::cas::{sanitize_filename, sanitize_relative_path};
 use crate::engines::LocalTaskResult;
 use crate::protocol::{SampleChunkSpec, TaskPayload, TileSpec};
 
-pub const HOLY_BLENDER_RUNNER_PY: &str = include_str!("../../assets/blender/holy_blender_runner.py");
+pub const HOLY_BLENDER_RUNNER_PY: &str =
+    include_str!("../../assets/blender/holy_blender_runner.py");
 
 /// Normalize human format aliases (`jpg`, `tif`, `exr`, `png`) to exact Blender `image_settings.file_format` enum values.
 pub fn normalize_blender_format(fmt: &str) -> String {
@@ -65,9 +66,8 @@ pub async fn probe_blend(blender_exe: &Path, blend_path: &Path) -> Result<BlendP
     let script = write_runner_script(tmp.path())?;
 
     let output = Command::new(blender_exe)
-        .arg("-b")
+        .args(["--factory-startup", "--disable-autoexec", "-b"])
         .arg(blend_path)
-        .arg("--factory-startup")
         .arg("--python-exit-code")
         .arg("1")
         .arg("-P")
@@ -75,9 +75,15 @@ pub async fn probe_blend(blender_exe: &Path, blend_path: &Path) -> Result<BlendP
         .arg("--")
         .arg("--action")
         .arg("probe")
+        .kill_on_drop(true)
         .output()
         .await
-        .with_context(|| format!("Failed to invoke Blender probe at {}", blender_exe.display()))?;
+        .with_context(|| {
+            format!(
+                "Failed to invoke Blender probe at {}",
+                blender_exe.display()
+            )
+        })?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -105,9 +111,8 @@ pub async fn pack_blend_staged(
     let script = write_runner_script(tmp.path())?;
 
     let output = Command::new(blender_exe)
-        .arg("-b")
+        .args(["--factory-startup", "--disable-autoexec", "-b"])
         .arg(blend_path)
-        .arg("--factory-startup")
         .arg("--python-exit-code")
         .arg("1")
         .arg("-P")
@@ -117,6 +122,7 @@ pub async fn pack_blend_staged(
         .arg("pack")
         .arg("--output")
         .arg(staged_output)
+        .kill_on_drop(true)
         .output()
         .await
         .context("Failed to run Blender asset pack")?;
@@ -135,22 +141,28 @@ pub async fn pack_blend_staged(
 /// Compute a clean non-overlapping tile grid with exact pixel rectangles and Blender [0..1] border coords.
 /// Note: Blender's Y border axis runs bottom (0.0) to top (1.0), whereas raster images run top (0) to bottom (H).
 pub fn compute_tile_grid(full_width: u32, full_height: u32, cols: u32, rows: u32) -> Vec<TileSpec> {
-    let cols = cols.max(1).min(full_width.max(1));
+    if full_width == 0 || full_height == 0 {
+        return Vec::new();
+    }
+    let cols = cols.max(1).min(full_width);
     let rows = rows.max(1).min(full_height.max(1));
-    let mut tiles = Vec::with_capacity((cols * rows) as usize);
+    let boundary = |index: u32, length: u32, count: u32| {
+        (u64::from(index) * u64::from(length) / u64::from(count)) as u32
+    };
+    let mut tiles = Vec::new();
 
     let mut idx = 0u32;
     for row in 0..rows {
         // Image top-to-bottom pixel range
-        let y0 = (row * full_height) / rows;
-        let y1 = ((row + 1) * full_height) / rows;
+        let y0 = boundary(row, full_height, rows);
+        let y1 = boundary(row + 1, full_height, rows);
         // Convert to Blender bottom-to-top normalized Y
         let b_max_y = (full_height - y0) as f32 / full_height as f32;
         let b_min_y = (full_height - y1) as f32 / full_height as f32;
 
         for col in 0..cols {
-            let x0 = (col * full_width) / cols;
-            let x1 = ((col + 1) * full_width) / cols;
+            let x0 = boundary(col, full_width, cols);
+            let x1 = boundary(col + 1, full_width, cols);
             let b_min_x = x0 as f32 / full_width as f32;
             let b_max_x = x1 as f32 / full_width as f32;
 
@@ -177,7 +189,11 @@ pub fn compute_tile_grid(full_width: u32, full_height: u32, cols: u32, rows: u32
 
 /// Split total Cycles samples into fine-grained chunks with distinct deterministic seeds so
 /// fast and slow PCs collaborate dynamically via work-stealing without seams.
-pub fn compute_sample_chunks(total_samples: u32, desired_chunks: u32, base_seed: u32) -> Vec<SampleChunkSpec> {
+pub fn compute_sample_chunks(
+    total_samples: u32,
+    desired_chunks: u32,
+    base_seed: u32,
+) -> Vec<SampleChunkSpec> {
     let total = total_samples.max(1);
     let n = desired_chunks.clamp(1, total);
     let base = total / n;
@@ -187,7 +203,7 @@ pub fn compute_sample_chunks(total_samples: u32, desired_chunks: u32, base_seed:
         .map(|i| SampleChunkSpec {
             chunk_index: i,
             samples: base + if i < rem { 1 } else { 0 },
-            seed: base_seed.wrapping_add(i.wrapping_mul(7919) + 1),
+            seed: base_seed.wrapping_add(i.wrapping_mul(7919)).wrapping_add(1),
         })
         .collect()
 }
@@ -212,8 +228,13 @@ pub fn stitch_tiles(
             .to_rgba8();
 
         let (tw, th) = tile_img.dimensions();
-        if tw == 0 || th == 0 {
-            continue;
+        if tw == 0 || th == 0 || tw.abs_diff(spec.px_w) > 1 || th.abs_diff(spec.px_h) > 1 {
+            bail!(
+                "Unexpected size {tw}x{th} for tile {} (expected {}x{})",
+                spec.tile_index,
+                spec.px_w,
+                spec.px_h
+            );
         }
         let target_w = spec.px_w.min(full_width.saturating_sub(spec.px_x));
         let target_h = spec.px_h.min(full_height.saturating_sub(spec.px_y));
@@ -337,7 +358,13 @@ pub async fn finalize_merged_exr(
     format: &str,
     denoise: bool,
 ) -> Result<()> {
-    if format.eq_ignore_ascii_case("OPEN_EXR") || final_output.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("exr")).unwrap_or(false) {
+    if format.eq_ignore_ascii_case("OPEN_EXR")
+        || final_output
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("exr"))
+            .unwrap_or(false)
+    {
         if merged_exr != final_output {
             std::fs::copy(merged_exr, final_output)?;
         }
@@ -348,9 +375,8 @@ pub async fn finalize_merged_exr(
         let tmp = tempfile::tempdir()?;
         let script = write_runner_script(tmp.path())?;
         let status = Command::new(bexe)
-            .arg("-b")
+            .args(["--factory-startup", "--disable-autoexec", "-b"])
             .arg(bpath)
-            .arg("--factory-startup")
             .arg("--python-exit-code")
             .arg("1")
             .arg("-P")
@@ -366,14 +392,18 @@ pub async fn finalize_merged_exr(
             .arg(format)
             .arg("--denoise")
             .arg(if denoise { "true" } else { "false" })
+            .kill_on_drop(true)
             .output()
             .await;
 
-        if let Ok(o) = status {
-            if o.status.success() && final_output.is_file() {
-                return Ok(());
-            }
+        let output = status.context("Failed to start Blender for EXR finalization")?;
+        if output.status.success() && final_output.is_file() {
+            return Ok(());
         }
+        bail!(
+            "Blender EXR finalization failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     // Pure-Rust ACES-like filmic + sRGB fallback when finalizing without local Blender
@@ -383,7 +413,13 @@ pub async fn finalize_merged_exr(
 pub fn tonemap_exr_to_png(exr_path: &Path, png_path: &Path) -> Result<()> {
     let img = exr_p::read_first_rgba_layer_from_file(
         exr_path,
-        |res, _| (res.width(), res.height(), vec![[0.0f32; 4]; res.width() * res.height()]),
+        |res, _| {
+            (
+                res.width(),
+                res.height(),
+                vec![[0.0f32; 4]; res.width() * res.height()],
+            )
+        },
         |buf, pos, (r, g, b, a): (f32, f32, f32, f32)| {
             buf.2[pos.y() * buf.0 + pos.x()] = [r, g, b, a];
         },
@@ -575,9 +611,8 @@ where
     let out_full = output_dir.join(safe_out_name);
 
     let mut cmd = Command::new(blender_exe);
-    cmd.arg("-b")
+    cmd.args(["--factory-startup", "--disable-autoexec", "-b"])
         .arg(&blend_full)
-        .arg("--factory-startup")
         .arg("--python-exit-code")
         .arg("1")
         .arg("-P")
@@ -612,7 +647,7 @@ where
     });
 
     let mut device_used = "AUTO".to_string();
-    let mut final_file = out_full.clone();
+    let final_file = out_full;
 
     loop {
         tokio::select! {
@@ -634,9 +669,7 @@ where
                                 if let Some(d) = val.get("device").and_then(|v| v.as_str()) {
                                     device_used = d.to_string();
                                 }
-                                if let Some(p) = val.get("output").and_then(|v| v.as_str()) {
-                                    final_file = PathBuf::from(p);
-                                }
+
                             }
                         }
                     }
@@ -657,7 +690,7 @@ where
         );
     }
 
-    if !final_file.is_file() {
+    if !final_file.is_file() || final_file.is_symlink() {
         bail!(
             "Blender completed without writing expected output {}",
             final_file.display()

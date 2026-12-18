@@ -1,8 +1,8 @@
 [package]
 name = "holy-render"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.89"
 description = "Zero-config LAN collaborative distributed renderer (Blender, FFmpeg & universal CLI) with AI-agent CLI, MCP server, interactive IDE setup, and live Web Dashboard"
 license = "MIT"
 readme = "README.md"
@@ -27,7 +27,7 @@ bincode = "1"
 blake3 = "1"
 bytes = "1"
 chacha20poly1305 = "0.10"
-chrono = { version = "0.4", features = ["serde"] }
+jiff = "0.2"
 clap = { version = "4", features = ["derive", "env"] }
 directories = "5"
 exr = "1.73"
@@ -44,21 +44,20 @@ sha2 = "0.10"
 socket2 = { version = "0.5", features = ["all"] }
 sysinfo = "0.33"
 tempfile = "3"
-thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 toml_edit = "0.22"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 walkdir = "2"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 zstd = "0.13"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
 
 [dev-dependencies]
-tokio-tungstenite = "0.26"
+tokio-tungstenite = "0.29"
 
 [profile.release]
 opt-level = 3

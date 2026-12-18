@@ -120,8 +120,8 @@ def cmd_probe():
     scene = bpy.context.scene
     render = scene.render
     scale = render.resolution_percentage / 100.0
-    eff_w = max(1, int(round(render.resolution_x * scale)))
-    eff_h = max(1, int(round(render.resolution_y * scale)))
+    eff_w = max(1, int(render.resolution_x * scale))
+    eff_h = max(1, int(render.resolution_y * scale))
 
     samples = 64
     use_denoising = False
@@ -208,10 +208,15 @@ def cmd_render(args):
     if "seed" in args and render.engine == "CYCLES":
         scene.cycles.seed = int(args["seed"])
 
-    if "res_x" in args:
-        render.resolution_x = int(args["res_x"])
-    if "res_y" in args:
-        render.resolution_y = int(args["res_y"])
+    if "res_x" in args or "res_y" in args:
+        # CLI overrides are final pixel dimensions. Keep the effective size of an unspecified axis.
+        percent = render.resolution_percentage
+        width = int(args.get("res_x", render.resolution_x * percent // 100))
+        height = int(args.get("res_y", render.resolution_y * percent // 100))
+        render.resolution_percentage = 100
+        render.resolution_x, render.resolution_y = width, height
+        if (render.resolution_x, render.resolution_y) != (width, height):
+            raise ValueError(f"Blender cannot render the requested size {width}x{height}")
     if "res_pct" in args:
         render.resolution_percentage = int(args["res_pct"])
 
@@ -271,8 +276,8 @@ def cmd_render(args):
         "output": actual_path,
         "device": device_used,
         "elapsed_secs": round(elapsed, 3),
-        "full_width": max(1, int(round(render.resolution_x * scale))),
-        "full_height": max(1, int(round(render.resolution_y * scale))),
+        "full_width": max(1, int(render.resolution_x * scale)),
+        "full_height": max(1, int(render.resolution_y * scale)),
         "size_bytes": os.path.getsize(actual_path) if os.path.isfile(actual_path) else 0,
     }
     print("HOLY_RENDER_DONE " + json.dumps(result), flush=True)
@@ -286,29 +291,31 @@ def cmd_finalize_exr(args):
     denoise = args.get("denoise", "false").lower() == "true"
 
     scene = bpy.context.scene
-    scene.use_nodes = True
-    tree = scene.node_tree
-    tree.nodes.clear()
-
     img = bpy.data.images.load(in_exr, check_existing=False)
-    img.colorspace_settings.name = "Linear Rec.709" if "Linear Rec.709" in [
-        i.identifier for i in img.colorspace_settings.bl_rna.properties["name"].enum_items
-    ] else "Linear"
+    scene.render.image_settings.file_format = fmt
+    if not denoise:
+        # Float EXRs load as scene-linear. save_render applies this scene's view transform.
+        img.save_render(out_path, scene=scene)
+        print("HOLY_FINALIZE_DONE " + json.dumps({"output": out_path}), flush=True)
+        return
+
+    if hasattr(scene, "compositing_node_group"):
+        tree = bpy.data.node_groups.new("Holy Render", "CompositorNodeTree")
+        scene.compositing_node_group = tree
+        tree.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+        comp_node = tree.nodes.new(type="NodeGroupOutput")
+    else:
+        scene.use_nodes = True
+        tree = scene.node_tree
+        tree.nodes.clear()
+        comp_node = tree.nodes.new(type="CompositorNodeComposite")
 
     img_node = tree.nodes.new(type="CompositorNodeImage")
     img_node.image = img
 
-    comp_node = tree.nodes.new(type="CompositorNodeComposite")
-
-    if denoise:
-        try:
-            dn_node = tree.nodes.new(type="CompositorNodeDenoise")
-            tree.links.new(img_node.outputs["Image"], dn_node.inputs["Image"])
-            tree.links.new(dn_node.outputs["Image"], comp_node.inputs["Image"])
-        except Exception:
-            tree.links.new(img_node.outputs["Image"], comp_node.inputs["Image"])
-    else:
-        tree.links.new(img_node.outputs["Image"], comp_node.inputs["Image"])
+    dn_node = tree.nodes.new(type="CompositorNodeDenoise")
+    tree.links.new(img_node.outputs["Image"], dn_node.inputs["Image"])
+    tree.links.new(dn_node.outputs["Image"], comp_node.inputs["Image"])
 
     scene.render.resolution_x = img.size[0]
     scene.render.resolution_y = img.size[1]

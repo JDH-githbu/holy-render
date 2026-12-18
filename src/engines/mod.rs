@@ -26,7 +26,9 @@ impl SplitMode {
             "frames" | "frame" => Ok(Self::Frames),
             "tiles" | "tile" | "border" => Ok(Self::Tiles),
             "samples" | "sample" => Ok(Self::Samples),
-            other => bail!("Invalid --split mode '{other}'. Expected: auto, frames, tiles, samples"),
+            other => {
+                bail!("Invalid --split mode '{other}'. Expected: auto, frames, tiles, samples")
+            }
         }
     }
 }
@@ -65,9 +67,9 @@ pub fn detect_engine_kind(input_path: &Path, explicit: Option<&str>) -> Result<E
                 "ffmpeg" | "video" => Ok(EngineKind::Ffmpeg),
                 "custom" | "cli" | "after-effects" | "cinema4d" | "maya" | "houdini"
                 | "hyperframes" => Ok(EngineKind::Custom),
-                other => bail!(
-                    "Unknown engine '{other}'. Supported: auto, blender, ffmpeg, custom"
-                ),
+                other => {
+                    bail!("Unknown engine '{other}'. Supported: auto, blender, ffmpeg, custom")
+                }
             };
         }
     }
@@ -96,6 +98,7 @@ pub fn parse_frame_spec(spec: &str) -> Result<Vec<i32>> {
         bail!("Frame specification cannot be empty");
     }
 
+    const MAX_FRAMES: usize = 1_000_000;
     let mut frames = Vec::new();
     for part in trimmed.split(',') {
         let part = part.trim();
@@ -115,8 +118,8 @@ pub fn parse_frame_spec(spec: &str) -> Result<Vec<i32>> {
             (part, 1)
         };
 
-        // Handle ranges like "1-120" or "-5-10" (using rfind on '-' after index 0)
-        if let Some(dash_pos) = range_part[1..].find('-').map(|i| i + 1) {
+        // Ignore a leading minus sign without slicing through a UTF-8 character.
+        if let Some((dash_pos, _)) = range_part.char_indices().skip(1).find(|(_, ch)| *ch == '-') {
             let start: i32 = range_part[..dash_pos]
                 .trim()
                 .parse()
@@ -128,15 +131,18 @@ pub fn parse_frame_spec(spec: &str) -> Result<Vec<i32>> {
             if end < start {
                 bail!("Frame range end ({end}) < start ({start}) in '{part}'");
             }
-            let mut f = start;
-            while f <= end {
-                frames.push(f);
-                f += step;
+            let count = (i64::from(end) - i64::from(start)) / i64::from(step) + 1;
+            if count > (MAX_FRAMES - frames.len()) as i64 {
+                bail!("Frame specification exceeds {MAX_FRAMES} frames");
             }
+            frames.extend((start..=end).step_by(step as usize));
         } else {
             let f: i32 = range_part
                 .parse()
                 .map_err(|_| anyhow::anyhow!("Invalid frame number '{part}'"))?;
+            if frames.len() == MAX_FRAMES {
+                bail!("Frame specification exceeds {MAX_FRAMES} frames");
+            }
             frames.push(f);
         }
     }
@@ -144,6 +150,8 @@ pub fn parse_frame_spec(spec: &str) -> Result<Vec<i32>> {
     if frames.is_empty() {
         bail!("Frame spec '{spec}' produced no frames");
     }
+    let mut seen = std::collections::HashSet::new();
+    frames.retain(|frame| seen.insert(*frame));
     Ok(frames)
 }
 
@@ -172,7 +180,15 @@ where
                         "Blender executable not found on this node. Run `holy-render engines install blender` or enable --auto-provision."
                     )
                 })?;
-            blender::execute_blender_task(&exe, payload, workspace_dir, output_dir, cancel_rx, on_progress).await
+            blender::execute_blender_task(
+                &exe,
+                payload,
+                workspace_dir,
+                output_dir,
+                cancel_rx,
+                on_progress,
+            )
+            .await
         }
         TaskPayload::FfmpegSegment { .. } => {
             let exe = engine_install
@@ -183,10 +199,19 @@ where
                         "FFmpeg executable not found on this node. Run `holy-render engines install ffmpeg` or enable --auto-provision."
                     )
                 })?;
-            ffmpeg::execute_ffmpeg_segment(&exe, payload, workspace_dir, output_dir, cancel_rx, on_progress).await
+            ffmpeg::execute_ffmpeg_segment(
+                &exe,
+                payload,
+                workspace_dir,
+                output_dir,
+                cancel_rx,
+                on_progress,
+            )
+            .await
         }
         TaskPayload::CustomCommand { .. } => {
-            custom::execute_custom_task(payload, workspace_dir, output_dir, cancel_rx, on_progress).await
+            custom::execute_custom_task(payload, workspace_dir, output_dir, cancel_rx, on_progress)
+                .await
         }
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -27,7 +27,7 @@ use crate::discovery::{run_discovery_responder, HostAnnounceProvider};
 use crate::engines::blender::probe_blend;
 use crate::engines::execute_task_locally;
 use crate::engines::ffmpeg::probe_video;
-use crate::engines::provision::{detect_all_engines, ensure_engine, find_best_engine};
+use crate::engines::provision::{detect_all_engines, ensure_engine};
 use crate::hardware::NodeHardware;
 use crate::protocol::{
     bincode_deserialize_bounded, bincode_serialize, EngineInstall, HandshakeMsg, TaskDispatch,
@@ -64,26 +64,42 @@ pub async fn start_host_daemon(opts: HostRuntimeOptions) -> Result<RunningHost> 
 
     let cas_root = opts.cas_root.unwrap_or_else(cas_dir);
     let work_root = opts.work_root.unwrap_or_else(work_dir);
-    std::fs::create_dir_all(&work_root)?;
+    // Older hosts have no directory lock. Claim the TCP port before touching their files.
+    let tcp_listener = TcpListener::bind(("0.0.0.0", config.cluster.tcp_port))
+        .await
+        .with_context(|| format!("Failed to bind Host TCP port {}", config.cluster.tcp_port))?;
+    let tcp_addr = tcp_listener.local_addr()?;
+    if config.cluster.tcp_port == 0 {
+        config.cluster.tcp_port = tcp_addr.port();
+        config.cluster.host_hints = crate::config::build_host_hints(tcp_addr.port());
+    }
+
+    // Never sweep another live daemon's workspace, even when a different port is requested.
+    let mut root_locks = Vec::new();
+    for root in [&work_root, &cas_root] {
+        std::fs::create_dir_all(root)?;
+        let lock = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join(".host.lock"))?;
+        lock.try_lock()
+            .with_context(|| format!("Host directory already in use: {}", root.display()))?;
+        root_locks.push(lock);
+    }
 
     // Sweep stale orphan task/probe dirs and incomplete .part-*/.tmp-* blobs left over from prior crashes/SIGKILL
     {
         let wr_clean = work_root.clone();
         let cr_clean = cas_root.clone();
-        let _ = tokio::task::spawn_blocking(move || cleanup_orphans_on_startup(&wr_clean, &cr_clean))
-            .await;
+        let _ =
+            tokio::task::spawn_blocking(move || cleanup_orphans_on_startup(&wr_clean, &cr_clean))
+                .await;
     }
 
     let cas_limit = config.cas_limit_gb.saturating_mul(1024 * 1024 * 1024);
-    let cas = Arc::new(
-        tokio::task::spawn_blocking(move || CasStore::new(cas_root, cas_limit)).await??,
-    );
-
-    let tcp_listener = TcpListener::bind(("0.0.0.0", config.cluster.tcp_port))
-        .await
-        .with_context(|| format!("Failed to bind Host TCP port {}", config.cluster.tcp_port))?;
-    let tcp_addr = tcp_listener.local_addr()?;
-    config.cluster.tcp_port = tcp_addr.port();
+    let cas =
+        Arc::new(tokio::task::spawn_blocking(move || CasStore::new(cas_root, cas_limit)).await??);
 
     let hw = tokio::task::spawn_blocking(NodeHardware::probe).await?;
     let engines = tokio::task::spawn_blocking(detect_all_engines).await?;
@@ -144,8 +160,8 @@ pub async fn start_host_daemon(opts: HostRuntimeOptions) -> Result<RunningHost> 
             let mut ticker = tokio::time::interval(Duration::from_secs(3));
             loop {
                 tokio::select! {
-                    _ = sd.changed() => {
-                        if *sd.borrow() { break; }
+                    result = sd.changed() => {
+                        if result.is_err() || *sd.borrow() { break; }
                     }
                     _ = ticker.tick() => {
                         let fresh = tokio::task::spawn_blocking(NodeHardware::probe).await;
@@ -167,7 +183,7 @@ pub async fn start_host_daemon(opts: HostRuntimeOptions) -> Result<RunningHost> 
     ))
     .await;
 
-    let max_conc = config.max_concurrent_tasks.max(1);
+    let max_conc = config.max_concurrent_tasks.clamp(1, Semaphore::MAX_PERMITS);
     let shared_ctx = Arc::new(HostSharedCtx {
         host_id: host_id.clone(),
         config: config.clone(),
@@ -176,6 +192,8 @@ pub async fn start_host_daemon(opts: HostRuntimeOptions) -> Result<RunningHost> 
         hw: hw_shared,
         engines: engines_shared,
         hub: Arc::clone(&hub),
+        _root_locks: root_locks,
+        shutdown: shutdown_rx.clone(),
         active_tasks: Arc::new(AtomicUsize::new(0)),
         task_semaphore: Arc::new(Semaphore::new(max_conc)),
     });
@@ -184,8 +202,8 @@ pub async fn start_host_daemon(opts: HostRuntimeOptions) -> Result<RunningHost> 
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = accept_sd.changed() => {
-                    if *accept_sd.borrow() {
+                result = accept_sd.changed() => {
+                    if result.is_err() || *accept_sd.borrow() {
                         break;
                     }
                 }
@@ -216,7 +234,11 @@ pub async fn start_host_daemon(opts: HostRuntimeOptions) -> Result<RunningHost> 
     })
 }
 
+type ActiveCancels = Arc<Mutex<HashMap<(String, u64), oneshot::Sender<()>>>>;
+
 struct HostSharedCtx {
+    _root_locks: Vec<File>,
+    shutdown: watch::Receiver<bool>,
     host_id: String,
     config: HostConfig,
     cas: Arc<CasStore>,
@@ -423,11 +445,13 @@ async fn handle_client_connection(
     ctx.hub
         .push_log(format!(
             "Client '{}' connected from {} ({} pts)",
-            client_hw.hostname, peer.ip(), client_hw.compute_score
+            client_hw.hostname,
+            peer.ip(),
+            client_hw.compute_score
         ))
         .await;
 
-    let (out_tx, mut out_rx) = mpsc::channel::<WireMsg>(128);
+    let (out_tx, mut out_rx) = mpsc::channel::<WireMsg>(8);
     let writer_handle = tokio::spawn(async move {
         let mut w = enc_writer;
         while let Some(msg) = out_rx.recv().await {
@@ -440,13 +464,22 @@ async fn handle_client_connection(
     // Track in-flight streaming blobs behind StdMutex so all disk decompression runs on spawn_blocking!
     let mut blob_receivers: HashMap<String, Arc<StdMutex<Option<StreamingBlobReceiver>>>> =
         HashMap::new();
-    let active_cancels: Arc<Mutex<HashMap<(String, u64), oneshot::Sender<()>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let active_cancels: ActiveCancels = Arc::new(Mutex::new(HashMap::new()));
 
+    let mut jobs = HashSet::new();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut requests = tokio::task::JoinSet::new();
+    let mut shutdown = ctx.shutdown.clone();
     loop {
-        let msg: WireMsg = match enc_reader.recv_msg().await {
-            Ok(m) => m,
-            Err(_) => break,
+        while tasks.try_join_next().is_some() {}
+        while requests.try_join_next().is_some() {}
+        let msg: WireMsg = tokio::select! {
+            _ = shutdown.wait_for(|stop| *stop) => break,
+            _ = out_tx.closed() => break,
+            result = enc_reader.recv_msg() => match result {
+                Ok(m) => m,
+                Err(_) => break,
+            },
         };
 
         match msg {
@@ -465,7 +498,7 @@ async fn handle_client_connection(
             WireMsg::CheckBlobs { hashes } => {
                 let cas = Arc::clone(&ctx.cas);
                 let tx_c = out_tx.clone();
-                tokio::spawn(async move {
+                requests.spawn(async move {
                     let missing = tokio::task::spawn_blocking(move || cas.missing_hashes(&hashes))
                         .await
                         .unwrap_or_default();
@@ -583,7 +616,7 @@ async fn handle_client_connection(
                 // Spawn off reader loop so downloading Blender never freezes Ping/CancelTask!
                 let ctx_e = Arc::clone(&ctx);
                 let tx_e = out_tx.clone();
-                tokio::spawn(async move {
+                requests.spawn(async move {
                     let allowed = allow_download && ctx_e.config.auto_provision_engines;
                     let res = ensure_engine(&kind, desired_version.as_deref(), allowed).await;
                     match res {
@@ -620,17 +653,18 @@ async fn handle_client_connection(
             } => {
                 let ctx_p = Arc::clone(&ctx);
                 let tx_p = out_tx.clone();
-                tokio::spawn(async move {
+                requests.spawn(async move {
                     let res: Result<String> = async {
-                        let safe_jid = sanitize_id(&job_id)?;
+                        sanitize_id(&job_id)?;
                         let safe_rel = sanitize_relative_path(&blend_rel_path)?;
-                        let engine = ensure_engine(
-                            "blender",
-                            None,
-                            ctx_p.config.auto_provision_engines,
-                        )
-                        .await?;
-                        let ws = ctx_p.work_root.join(format!("probe-blend-{safe_jid}"));
+                        let engine =
+                            ensure_engine("blender", None, ctx_p.config.auto_provision_engines)
+                                .await?;
+                        let _permit = ctx_p.task_semaphore.acquire().await?;
+                        let dir = tempfile::Builder::new()
+                            .prefix("probe-")
+                            .tempdir_in(&ctx_p.work_root)?;
+                        let ws = dir.path().to_path_buf();
                         let cas = Arc::clone(&ctx_p.cas);
                         let ws_c = ws.clone();
                         tokio::task::spawn_blocking(move || {
@@ -642,7 +676,7 @@ async fn handle_client_connection(
                             &ws.join(&safe_rel),
                         )
                         .await;
-                        let _ = tokio::fs::remove_dir_all(&ws).await;
+                        drop(dir);
                         Ok(serde_json::to_string(&probe?)?)
                     }
                     .await;
@@ -669,17 +703,18 @@ async fn handle_client_connection(
             } => {
                 let ctx_p = Arc::clone(&ctx);
                 let tx_p = out_tx.clone();
-                tokio::spawn(async move {
+                requests.spawn(async move {
                     let res: Result<String> = async {
-                        let safe_jid = sanitize_id(&job_id)?;
+                        sanitize_id(&job_id)?;
                         let safe_rel = sanitize_relative_path(&input_rel_path)?;
-                        let engine = ensure_engine(
-                            "ffmpeg",
-                            None,
-                            ctx_p.config.auto_provision_engines,
-                        )
-                        .await?;
-                        let ws = ctx_p.work_root.join(format!("probe-video-{safe_jid}"));
+                        let engine =
+                            ensure_engine("ffmpeg", None, ctx_p.config.auto_provision_engines)
+                                .await?;
+                        let _permit = ctx_p.task_semaphore.acquire().await?;
+                        let dir = tempfile::Builder::new()
+                            .prefix("probe-")
+                            .tempdir_in(&ctx_p.work_root)?;
+                        let ws = dir.path().to_path_buf();
                         let cas = Arc::clone(&ctx_p.cas);
                         let ws_c = ws.clone();
                         tokio::task::spawn_blocking(move || {
@@ -691,7 +726,7 @@ async fn handle_client_connection(
                             &ws.join(&safe_rel),
                         )
                         .await;
-                        let _ = tokio::fs::remove_dir_all(&ws).await;
+                        drop(dir);
                         Ok(serde_json::to_string(&probe?)?)
                     }
                     .await;
@@ -713,15 +748,20 @@ async fn handle_client_connection(
             }
             WireMsg::DispatchTask(dispatch) => {
                 let (cancel_tx, cancel_rx) = oneshot::channel();
-                active_cancels
-                    .lock()
-                    .await
-                    .insert((dispatch.task_id.clone(), dispatch.attempt_id), cancel_tx);
+                let key = (dispatch.task_id.clone(), dispatch.attempt_id);
+                {
+                    let mut cancels = active_cancels.lock().await;
+                    if cancels.contains_key(&key) {
+                        break;
+                    }
+                    cancels.insert(key, cancel_tx);
+                }
+                jobs.insert(dispatch.job_id.clone());
 
                 let ctx_t = Arc::clone(&ctx);
                 let tx_t = out_tx.clone();
                 let cancels_t = Arc::clone(&active_cancels);
-                tokio::spawn(async move {
+                tasks.spawn(async move {
                     run_dispatched_task(dispatch, ctx_t, tx_t, cancels_t, cancel_rx).await;
                 });
             }
@@ -734,9 +774,16 @@ async fn handle_client_connection(
                 }
             }
             WireMsg::JobFinished { job_id } => {
+                if !jobs.contains(&job_id) {
+                    continue;
+                }
+                // A cancelled duplicate can still be cleaning up. Clear again on disconnect.
                 ctx.hub.clear_active_job(&job_id).await;
                 ctx.hub
-                    .push_log(format!("Job {} finished", &job_id[..job_id.len().min(8)]))
+                    .push_log(format!(
+                        "Job {} finished",
+                        job_id.chars().take(8).collect::<String>()
+                    ))
                     .await;
             }
             _ => {}
@@ -746,13 +793,21 @@ async fn handle_client_connection(
     for (_, tx) in active_cancels.lock().await.drain() {
         let _ = tx.send(());
     }
+    requests.abort_all();
+    writer_handle.abort();
     drop(out_tx);
-    let _ = writer_handle.await;
+    while tasks.join_next().await.is_some() {}
+    for job_id in jobs {
+        ctx.hub.clear_active_job(&job_id).await;
+    }
     ctx.hub.remove_node(&client_id).await;
     ctx.hub
         .push_log(format!("Client '{}' disconnected", client_hw.hostname))
         .await;
-    info!("Client {peer} ({}) disconnected cleanly", client_hw.hostname);
+    info!(
+        "Client {peer} ({}) disconnected cleanly",
+        client_hw.hostname
+    );
     Ok(())
 }
 
@@ -760,7 +815,7 @@ async fn run_dispatched_task(
     dispatch: TaskDispatch,
     ctx: Arc<HostSharedCtx>,
     out_tx: mpsc::Sender<WireMsg>,
-    active_cancels: Arc<Mutex<HashMap<(String, u64), oneshot::Sender<()>>>>,
+    active_cancels: ActiveCancels,
     mut cancel_rx: oneshot::Receiver<()>,
 ) {
     let t0 = Instant::now();
@@ -770,6 +825,19 @@ async fn run_dispatched_task(
     let validation_res: Result<(String, String)> = (|| {
         let jid = sanitize_id(&dispatch.job_id)?.to_string();
         let tid = sanitize_id(&dispatch.task_id)?.to_string();
+        let kind = match &dispatch.payload {
+            TaskPayload::CustomCommand { .. } => "custom",
+            TaskPayload::FfmpegSegment { extra_args, .. } => {
+                if !extra_args.is_empty() && !ctx.config.allow_custom_commands {
+                    bail!("Custom FFmpeg arguments are disabled by host policy");
+                }
+                "ffmpeg"
+            }
+            _ => "blender",
+        };
+        if dispatch.engine_kind != kind {
+            bail!("Engine and task type do not match");
+        }
         if matches!(dispatch.payload, TaskPayload::CustomCommand { .. })
             && !ctx.config.allow_custom_commands
         {
@@ -838,9 +906,7 @@ async fn run_dispatched_task(
         )
         .await;
 
-    let job_dir = ctx
-        .work_root
-        .join(format!("task-{safe_jid}-{safe_tid}-{}", dispatch.attempt_id));
+    let job_dir = ctx.work_root.join(format!("task-{}", Uuid::new_v4()));
     let ws_dir = job_dir.join("ws");
     let out_dir = job_dir.join("out");
 
@@ -851,29 +917,22 @@ async fn run_dispatched_task(
         let cas = Arc::clone(&ctx.cas);
         let manifest = dispatch.manifest.clone();
         let ws_c = ws_dir.clone();
-        tokio::task::spawn_blocking(move || cas.materialize_manifest(&manifest, &ws_c, allow_hardlink))
-            .await??;
+        tokio::task::spawn_blocking(move || {
+            cas.materialize_manifest(&manifest, &ws_c, allow_hardlink)
+        })
+        .await??;
 
         let engine_install = if dispatch.engine_kind == "custom" {
             None
         } else {
-            let existing = {
-                let kind_c = dispatch.engine_kind.clone();
-                let ver_c = dispatch.required_engine_version.clone();
-                tokio::task::spawn_blocking(move || find_best_engine(&kind_c, ver_c.as_deref()))
-                    .await?
-            };
-            match existing {
-                Some(e) => Some(e),
-                None => Some(
-                    ensure_engine(
-                        &dispatch.engine_kind,
-                        dispatch.required_engine_version.as_deref(),
-                        ctx.config.auto_provision_engines,
-                    )
-                    .await?,
-                ),
-            }
+            Some(
+                ensure_engine(
+                    &dispatch.engine_kind,
+                    dispatch.required_engine_version.as_deref(),
+                    ctx.config.auto_provision_engines,
+                )
+                .await?,
+            )
         };
 
         let tx_prog = out_tx.clone();
@@ -921,18 +980,19 @@ async fn run_dispatched_task(
                 && meta.len() <= 8 * 1024 * 1024;
 
             let fp = file_path.clone();
-            let (blake3_hex, raw_size, maybe_preview) = tokio::task::spawn_blocking(move || -> Result<(String, u64, Option<Vec<u8>>)> {
-                if is_small_png {
-                    let bytes = std::fs::read(&fp)?;
-                    let h = blake3::hash(&bytes).to_hex().to_string();
-                    let sz = bytes.len() as u64;
-                    Ok((h, sz, Some(bytes)))
-                } else {
-                    let (h, sz) = hash_file(&fp)?;
-                    Ok((h, sz, None))
-                }
-            })
-            .await??;
+            let (blake3_hex, raw_size, maybe_preview) =
+                tokio::task::spawn_blocking(move || -> Result<(String, u64, Option<Vec<u8>>)> {
+                    if is_small_png {
+                        let bytes = std::fs::read(&fp)?;
+                        let h = blake3::hash(&bytes).to_hex().to_string();
+                        let sz = bytes.len() as u64;
+                        Ok((h, sz, Some(bytes)))
+                    } else {
+                        let (h, sz) = hash_file(&fp)?;
+                        Ok((h, sz, None))
+                    }
+                })
+                .await??;
 
             if let Some(p) = maybe_preview {
                 preview_png = Some(p);

@@ -66,7 +66,9 @@ pub fn encode_signed_udp(auth_key: &[u8; 32], payload: &DiscoveryPayload) -> Res
 
 /// Strictly verify magic and constant-time BLAKE3-HMAC BEFORE invoking bincode deserialization.
 pub fn decode_signed_udp(auth_key: &[u8; 32], raw: &[u8]) -> Result<DiscoveryPayload> {
-    if raw.len() < UDP_HEADER_LEN || (raw.len() as u64) > UDP_HEADER_LEN as u64 + MAX_UDP_PAYLOAD_BYTES {
+    if raw.len() < UDP_HEADER_LEN
+        || (raw.len() as u64) > UDP_HEADER_LEN as u64 + MAX_UDP_PAYLOAD_BYTES
+    {
         bail!("Invalid discovery UDP datagram length: {}", raw.len());
     }
     if raw[..4] != DISCOVERY_MAGIC {
@@ -236,8 +238,8 @@ pub async fn run_discovery_responder(
     let mut buf = vec![0u8; 8192];
     loop {
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            result = shutdown.changed() => {
+                if result.is_err() || *shutdown.borrow() {
                     break;
                 }
             }
@@ -396,7 +398,9 @@ pub async fn discover_and_connect_clusters(
     // and 120ms for single direct local LAN host.
     let grace_ms = if has_vpn_or_multi { 400 } else { 120 };
     let mut best_by_host: HashMap<String, (String, AuthenticatedHostConn)> = HashMap::new();
-    let overall_deadline = Instant::now() + timeout.max(Duration::from_millis(500));
+    let overall_deadline = Instant::now()
+        .checked_add(timeout.max(Duration::from_millis(500)))
+        .context("Discovery timeout out of range")?;
     let mut grace_deadline: Option<Instant> = None;
     let mut udp_closed = false;
 
@@ -639,7 +643,10 @@ pub fn normalize_host_addr(raw: &str, default_port: u16) -> String {
     }
     // Hostname:port or IPv4:port (single colon followed by numeric port)
     if let Some((_, port_part)) = trimmed.rsplit_once(':') {
-        if !trimmed.starts_with('[') && port_part.parse::<u16>().is_ok() && !trimmed[..trimmed.len() - port_part.len() - 1].contains(':') {
+        if !trimmed.starts_with('[')
+            && port_part.parse::<u16>().is_ok()
+            && !trimmed[..trimmed.len() - port_part.len() - 1].contains(':')
+        {
             return trimmed.to_string();
         }
     }

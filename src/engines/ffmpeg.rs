@@ -44,6 +44,7 @@ pub async fn probe_video(ffmpeg_exe: &Path, input_path: &Path) -> Result<VideoPr
             "-show_streams",
         ])
         .arg(input_path)
+        .kill_on_drop(true)
         .output()
         .await
         .with_context(|| format!("Failed to invoke ffprobe at {}", ffprobe.display()))?;
@@ -57,7 +58,7 @@ pub async fn probe_video(ffmpeg_exe: &Path, input_path: &Path) -> Result<VideoPr
     }
 
     let val: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-    let duration_secs = val
+    let mut duration_secs = val
         .pointer("/format/duration")
         .and_then(|v| v.as_str())
         .and_then(|s| s.parse::<f64>().ok())
@@ -78,6 +79,15 @@ pub async fn probe_video(ffmpeg_exe: &Path, input_path: &Path) -> Result<VideoPr
     for st in streams {
         let kind = st.get("codec_type").and_then(|v| v.as_str()).unwrap_or("");
         if kind == "video" && width == 0 {
+            // Container duration can include a longer audio tail with no video frames.
+            if let Some(duration) = st
+                .get("duration")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                duration_secs = duration;
+            }
             width = st.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             height = st.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             video_codec = st
@@ -110,7 +120,7 @@ pub async fn probe_video(ffmpeg_exe: &Path, input_path: &Path) -> Result<VideoPr
 }
 
 pub fn plan_video_segments(duration_secs: f64, desired_segments: u32) -> Vec<(u32, f64, f64)> {
-    if duration_secs <= 0.0 {
+    if !duration_secs.is_finite() || duration_secs <= 0.0 {
         return vec![(0, 0.0, 0.0)];
     }
     let min_seg = 4.0f64;
@@ -192,7 +202,7 @@ where
         .await;
         match first {
             Ok(()) => (Ok(()), chosen_codec),
-            Err(e) if *cancel_watch_rx.borrow() => (Err(e), chosen_codec),
+            Err(e) if *cancel_watch_rx.borrow() || video_codec != "auto" => (Err(e), chosen_codec),
             Err(_) => (
                 run_ffmpeg_once(
                     ffmpeg_exe,
@@ -229,7 +239,10 @@ where
 
     res?;
     if !output_full.is_file() {
-        bail!("FFmpeg produced no output file at {}", output_full.display());
+        bail!(
+            "FFmpeg produced no output file at {}",
+            output_full.display()
+        );
     }
     on_progress(100.0, format!("Encoded ({actual_codec})"));
 
@@ -270,11 +283,8 @@ async fn run_ffmpeg_once(
     }
 
     // Video only in segment; audio is muxed cleanly during final concat for zero audio click seams.
-    // `-avoid_negative_ts make_zero` aligns segment timestamps cleanly for lossless concat.
-    cmd.arg("-an")
-        .arg("-c:v")
-        .arg(codec)
-        .args(["-avoid_negative_ts", "make_zero"]);
+    // Preserve encoder delay. Shifting every segment by its B-frame delay introduces gaps.
+    cmd.args(["-map", "0:v:0", "-an", "-c:v", codec]);
     if codec.ends_with("_nvenc") {
         cmd.args(["-preset", "p5", "-rc", "vbr", "-cq", &crf.to_string()]);
     } else if codec.contains("vp9") || codec.contains("vp8") {
@@ -331,6 +341,14 @@ async fn run_ffmpeg_once(
     Ok(())
 }
 
+fn concat_path(path: &Path) -> Result<String> {
+    let path = path.to_str().context("FFmpeg path is not UTF-8")?;
+    if path.contains(['\n', '\r']) {
+        bail!("FFmpeg list paths cannot contain line breaks");
+    }
+    Ok(path.replace('\'', "'\\''"))
+}
+
 /// Losslessly concatenate encoded video segments and mux original audio stream if present.
 pub async fn concat_segments(
     ffmpeg_exe: &Path,
@@ -347,7 +365,7 @@ pub async fn concat_segments(
     let mut body = String::new();
     for seg in segments {
         let canon = crate::config::clean_canonical_path(seg);
-        let escaped = canon.to_string_lossy().replace('\'', "'\\''");
+        let escaped = concat_path(&canon)?;
         body.push_str(&format!("file '{}'\n", escaped));
     }
     std::fs::write(&list_file, body)?;
@@ -357,8 +375,18 @@ pub async fn concat_segments(
     }
 
     let mut cmd = Command::new(ffmpeg_exe);
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i"])
-        .arg(&list_file);
+    cmd.args([
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+    ])
+    .arg(&list_file);
 
     if let Some(orig) = original_audio_source {
         let is_webm = output_path
@@ -376,13 +404,12 @@ pub async fn concat_segments(
             "copy",
             "-c:a",
             audio_codec,
-            "-shortest",
         ]);
     } else {
         cmd.args(["-c", "copy"]);
     }
 
-    cmd.arg(output_path);
+    cmd.arg(output_path).kill_on_drop(true);
     let out = cmd.output().await?;
     if !out.status.success() {
         bail!(
@@ -404,9 +431,13 @@ pub fn sort_frame_paths_numerically(paths: &mut [PathBuf]) {
                 .unwrap_or("")
                 .to_string();
             let num = name
-                .rsplit(|c: char| !c.is_ascii_digit())
-                .find(|s| !s.is_empty())
-                .and_then(|s| s.parse::<i64>().ok());
+                .strip_prefix("frame_")
+                .and_then(|v| v.parse::<i64>().ok())
+                .or_else(|| {
+                    name.rsplit(|c: char| !c.is_ascii_digit())
+                        .find(|s| !s.is_empty())
+                        .and_then(|s| s.parse::<i64>().ok())
+                });
             (num, p.to_string_lossy().to_string())
         };
         key(a).cmp(&key(b))
@@ -414,7 +445,7 @@ pub fn sort_frame_paths_numerically(paths: &mut [PathBuf]) {
 }
 
 /// Assemble a numbered image sequence (e.g. frame_0001.png, frame_0002.png, ...) into MP4/WebM/MOV.
-/// Honors `--codec`, `--crf`, auto-detects NVENC (with libx264 fallback), and uses modern `-fps_mode vfr`.
+/// Set an explicit time base for every still so each file contributes exactly one frame.
 pub async fn assemble_image_sequence(
     ffmpeg_exe: &Path,
     frame_files: &[PathBuf],
@@ -431,18 +462,15 @@ pub async fn assemble_image_sequence(
 
     let tmp = tempfile::tempdir()?;
     let list_file = tmp.path().join("frames.txt");
-    let frame_dur = 1.0 / (fps.max(1) as f64);
+    if fps == 0 {
+        bail!("FPS must be positive");
+    }
 
     let mut body = String::new();
     for f in &ordered {
         let canon = crate::config::clean_canonical_path(f);
-        let escaped = canon.to_string_lossy().replace('\'', "'\\''");
-        body.push_str(&format!("file '{}'\nduration {:.6}\n", escaped, frame_dur));
-    }
-    if let Some(last) = ordered.last() {
-        let canon = crate::config::clean_canonical_path(last);
-        let escaped = canon.to_string_lossy().replace('\'', "'\\''");
-        body.push_str(&format!("file '{}'\n", escaped));
+        let escaped = concat_path(&canon)?;
+        body.push_str(&format!("file '{escaped}'\noption framerate {fps}\n"));
     }
     std::fs::write(&list_file, body)?;
 
@@ -482,7 +510,16 @@ pub async fn assemble_image_sequence(
             "-i",
         ])
         .arg(&list_file)
-        .args(["-fps_mode", "vfr", "-c:v", chosen]);
+        .args([
+            "-vf",
+            &format!("setpts=N/({fps}*TB)"),
+            "-r",
+            &fps.to_string(),
+            "-fps_mode",
+            "cfr",
+            "-c:v",
+            chosen,
+        ]);
         if chosen.ends_with("_nvenc") {
             c.args(["-preset", "p5", "-rc", "vbr", "-cq", &crf.to_string()]);
         } else if chosen.contains("vp9") {
@@ -493,12 +530,12 @@ pub async fn assemble_image_sequence(
         if chosen == "libx264" || chosen == "h264_nvenc" {
             c.args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
         }
-        c.arg(output_video);
+        c.arg(output_video).kill_on_drop(true);
         c
     };
 
     let out = run_encode(preferred_codec).output().await?;
-    if !out.status.success() && preferred_codec.ends_with("_nvenc") {
+    if !out.status.success() && codec == "auto" && preferred_codec.ends_with("_nvenc") {
         let fallback = run_encode("libx264").output().await?;
         if !fallback.status.success() {
             bail!(

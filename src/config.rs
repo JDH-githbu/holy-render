@@ -128,7 +128,8 @@ pub fn generate_auth_token_hex() -> String {
 }
 
 pub fn decode_auth_key(token_hex: &str) -> Result<[u8; 32]> {
-    let bytes = hex::decode(token_hex.trim()).context("Invalid hex auth_token in cluster config")?;
+    let bytes =
+        hex::decode(token_hex.trim()).context("Invalid hex auth_token in cluster config")?;
     if bytes.len() != 32 {
         anyhow::bail!(
             "auth_token must be 32 bytes (64 hex chars), got {} bytes",
@@ -463,7 +464,11 @@ impl ClusterConfig {
     pub fn discover_all(explicit: &[PathBuf]) -> Result<Vec<(Self, PathBuf)>> {
         let mut results: Vec<(Self, PathBuf)> = Vec::new();
 
-        fn push_or_merge(results: &mut Vec<(ClusterConfig, PathBuf)>, cfg: ClusterConfig, path: PathBuf) {
+        fn push_or_merge(
+            results: &mut Vec<(ClusterConfig, PathBuf)>,
+            cfg: ClusterConfig,
+            path: PathBuf,
+        ) {
             if let Some((existing, _)) = results
                 .iter_mut()
                 .find(|(c, _)| c.cluster_id == cfg.cluster_id)
@@ -563,6 +568,25 @@ impl HostConfig {
         dashboard_port: Option<u16>,
         join_cluster: Option<&Path>,
     ) -> Result<(Self, PathBuf)> {
+        let (cfg, path) = Self::prepare(
+            explicit_path,
+            tcp_port,
+            discovery_port,
+            dashboard_port,
+            join_cluster,
+        )?;
+        cfg.save_to(&path)?;
+        Ok((cfg, path))
+    }
+
+    /// Build a candidate without modifying the running daemon's configuration.
+    pub fn prepare(
+        explicit_path: Option<&Path>,
+        tcp_port: Option<u16>,
+        discovery_port: Option<u16>,
+        dashboard_port: Option<u16>,
+        join_cluster: Option<&Path>,
+    ) -> Result<(Self, PathBuf)> {
         let path = explicit_path
             .map(PathBuf::from)
             .unwrap_or_else(host_config_path);
@@ -577,6 +601,15 @@ impl HostConfig {
                 cluster.discovery_port = p;
             }
             cluster.host_hints = build_host_hints(cluster.tcp_port);
+            if path.is_file() {
+                let mut previous = Self::load_from(&path)?;
+                cluster.protocol_version = PROTOCOL_VERSION;
+                previous.cluster = cluster;
+                if let Some(port) = dashboard_port {
+                    previous.dashboard_port = port;
+                }
+                return Ok((previous, path));
+            }
             HostConfig {
                 cluster,
                 dashboard_port: dashboard_port.unwrap_or(DEFAULT_DASHBOARD_PORT),
@@ -615,7 +648,6 @@ impl HostConfig {
         };
 
         cfg.cluster.protocol_version = PROTOCOL_VERSION;
-        cfg.save_to(&path)?;
         Ok((cfg, path))
     }
 
@@ -636,20 +668,22 @@ impl HostConfig {
 
 /// Write file atomically via temp sibling + rename so concurrent CLI & MCP reads never see half-written JSON.
 pub fn atomic_write_string(path: &Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let tmp = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
-    std::fs::write(&tmp, content)?;
-    if std::fs::rename(&tmp, path).is_err() {
-        // Windows rename fails if destination exists on older APIs or concurrent open; remove+rename fallback
-        let _ = std::fs::remove_file(path);
-        if std::fs::rename(&tmp, path).is_err() {
-            std::fs::copy(&tmp, path)?;
-            let _ = std::fs::remove_file(&tmp);
-        }
-    }
+    atomic_write(path, content.as_bytes())
+}
+
+/// Keep the old file intact until a complete sibling is ready for replacement.
+/// NamedTempFile also gives new secret-bearing files owner-only permissions on Unix.
+pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(content)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)
+        .with_context(|| format!("Cannot replace {}", path.display()))?;
     Ok(())
 }

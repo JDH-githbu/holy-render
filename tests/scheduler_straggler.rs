@@ -92,9 +92,16 @@ async fn asymmetric_rtx_plus_weak_laptop_collaborate_and_rescue_straggler() {
     }
 
     let fast_done = report.tasks_by_worker.get("fast_pc").copied().unwrap_or(0);
-    let slow_done = report.tasks_by_worker.get("weak_laptop").copied().unwrap_or(0);
+    let slow_done = report
+        .tasks_by_worker
+        .get("weak_laptop")
+        .copied()
+        .unwrap_or(0);
 
-    assert!(fast_done >= 14, "fast PC should do the heavy lifting, got {fast_done}");
+    assert!(
+        fast_done >= 14,
+        "fast PC should do the heavy lifting, got {fast_done}"
+    );
     assert!(
         slow_done >= 1,
         "weak laptop should genuinely contribute at least 1 task, got {slow_done}"

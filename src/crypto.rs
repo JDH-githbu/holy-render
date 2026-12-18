@@ -5,7 +5,9 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::protocol::{bincode_deserialize_bounded, bincode_serialize, MAX_HANDSHAKE_BYTES, MAX_WIRE_MSG_BYTES};
+use crate::protocol::{
+    bincode_deserialize_bounded, bincode_serialize, MAX_HANDSHAKE_BYTES, MAX_WIRE_MSG_BYTES,
+};
 
 pub const MAX_FRAME_BYTES: usize = MAX_WIRE_MSG_BYTES as usize; // 16 MiB frame ceiling (large assets & artifacts stream in 2 MiB chunks)
 
@@ -80,7 +82,10 @@ pub fn compute_discovery_tag(auth_key: &[u8; 32], payload: &[u8]) -> [u8; 32] {
 }
 
 /// Write a plain length-prefixed frame (used ONLY during initial handshake before AEAD keys exist).
-pub async fn write_plain_frame<W: AsyncWrite + Unpin>(writer: &mut W, payload: &[u8]) -> Result<()> {
+pub async fn write_plain_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+) -> Result<()> {
     if payload.len() as u64 > MAX_HANDSHAKE_BYTES {
         bail!("Plain handshake frame too large: {} bytes", payload.len());
     }
@@ -178,7 +183,7 @@ impl<R: AsyncRead + Unpin> EncryptedReader<R> {
         let mut len_buf = [0u8; 4];
         self.inner.read_exact(&mut len_buf).await?;
         let len = u32::from_be_bytes(len_buf) as usize;
-        if len < 16 || len > MAX_FRAME_BYTES + 16 {
+        if !(16..=MAX_FRAME_BYTES + 16).contains(&len) {
             bail!("Invalid encrypted frame length: {len}");
         }
         let mut ct = vec![0u8; len];
@@ -192,10 +197,9 @@ impl<R: AsyncRead + Unpin> EncryptedReader<R> {
 
         let nonce_bytes = counter_to_nonce(seq);
         let nonce = Nonce::from_slice(&nonce_bytes);
-        let plaintext = self
-            .cipher
-            .decrypt(nonce, ct.as_ref())
-            .map_err(|_| anyhow::anyhow!("AEAD authentication/decryption failed (tampered frame or wrong key)"))?;
+        let plaintext = self.cipher.decrypt(nonce, ct.as_ref()).map_err(|_| {
+            anyhow::anyhow!("AEAD authentication/decryption failed (tampered frame or wrong key)")
+        })?;
         Ok(plaintext)
     }
 

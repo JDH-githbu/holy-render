@@ -32,10 +32,16 @@ async fn main() -> ExitCode {
         .without_time()
         .try_init();
 
+    let (json, ndjson) = (cli.json, cli.ndjson);
     match dispatch(cli).await {
         Ok(code) => code,
         Err(e) => {
-            if std::env::args().any(|a| a == "--json") {
+            if ndjson {
+                println!(
+                    "{}",
+                    serde_json::json!({"event": "error", "ok": false, "error": format!("{e:#}")})
+                );
+            } else if json {
                 println!(
                     "{}",
                     serde_json::json!({
@@ -59,13 +65,14 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
 
     match cli.command {
         Commands::Host(args) => {
-            let (mut host_cfg, cfg_file) = HostConfig::load_or_init(
+            let (mut host_cfg, cfg_file) = HostConfig::prepare(
                 args.host_config.as_deref(),
                 args.port,
                 args.discovery_port,
                 args.dashboard_port,
                 args.join.as_deref(),
             )?;
+            let mut persistent_cfg = host_cfg.clone();
             if args.no_custom_commands {
                 host_cfg.allow_custom_commands = false;
             }
@@ -84,6 +91,10 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                 enable_dashboard: !args.no_dashboard,
             })
             .await?;
+
+            // Commit pairing changes only after the daemon has acquired its locks and ports.
+            persistent_cfg.cluster = running.config.cluster.clone();
+            persistent_cfg.save_to(&cfg_file)?;
 
             // Export fresh zero-config holy-render-agent-kit.zip automatically!
             let kit_info = if !args.no_export_kit {
@@ -120,8 +131,15 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                 println!("  Cluster ID  : {}", running.config.cluster.cluster_id);
                 println!("  Config      : {}", cfg_file.display());
                 println!("  LAN TCP     : 0.0.0.0:{}", running.tcp_addr.port());
-                println!("  Discovery   : UDP :{} + Multicast {}", running.config.cluster.discovery_port, running.config.cluster.discovery_multicast);
-                println!("  LAN Hints   : {}", running.config.cluster.host_hints.join(", "));
+                println!(
+                    "  Discovery   : UDP :{} + Multicast {}",
+                    running.config.cluster.discovery_port,
+                    running.config.cluster.discovery_multicast
+                );
+                println!(
+                    "  LAN Hints   : {}",
+                    running.config.cluster.host_hints.join(", ")
+                );
                 if let Some(da) = running.dashboard_addr {
                     println!("  Web UI      : http://127.0.0.1:{}", da.port());
                 }
@@ -222,11 +240,14 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             };
 
             let summary = run_distributed_render(&cfg_paths, opts).await?;
-            if json_mode {
+            if json_mode && !ndjson_mode {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
             } else if !ndjson_mode {
                 println!("Render Complete!");
-                println!("  Engine    : {} ({})", summary.engine, summary.split_strategy);
+                println!(
+                    "  Engine    : {} ({})",
+                    summary.engine, summary.split_strategy
+                );
                 println!(
                     "  Tasks     : {} finished in {:.2}s (straggler rescues: {}, retries: {})",
                     summary.total_tasks,
@@ -306,6 +327,13 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         Commands::ExportKit(args) => {
             let (mut cluster, src) = match ClusterConfig::discover_and_load(first_cfg) {
                 Ok(c) => c,
+                Err(err)
+                    if first_cfg.is_some()
+                        || std::env::var("HOLY_RENDER_CONFIG")
+                            .is_ok_and(|v| !v.trim().is_empty()) =>
+                {
+                    return Err(err)
+                }
                 Err(_) => {
                     let (hc, p) = HostConfig::load_or_init(None, None, None, None, None)?;
                     (hc.cluster, p)
@@ -333,7 +361,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                     out_path.display(),
                     size as f64 / (1024.0 * 1024.0)
                 );
-                println!("Drop this .zip to any laptop/friend or AI agent — zero manual config needed.");
+                println!(
+                    "Drop this .zip to any laptop/friend or AI agent — zero manual config needed."
+                );
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -438,10 +468,25 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                     }))?
                 );
             } else {
-                println!("Holy Render Doctor v{} ({})", report.version, report.git_hash);
-                println!("  Host       : {} ({}/{})", report.hardware.hostname, report.hardware.os, report.hardware.arch);
-                println!("  CPU        : {} ({}C/{}T)", report.hardware.cpu_brand, report.hardware.physical_cores, report.hardware.logical_cores);
-                println!("  GPU        : {} | Backends: {:?}", report.hardware.gpu_summary(), report.hardware.gpu_backends);
+                println!(
+                    "Holy Render Doctor v{} ({})",
+                    report.version, report.git_hash
+                );
+                println!(
+                    "  Host       : {} ({}/{})",
+                    report.hardware.hostname, report.hardware.os, report.hardware.arch
+                );
+                println!(
+                    "  CPU        : {} ({}C/{}T)",
+                    report.hardware.cpu_brand,
+                    report.hardware.physical_cores,
+                    report.hardware.logical_cores
+                );
+                println!(
+                    "  GPU        : {} | Backends: {:?}",
+                    report.hardware.gpu_summary(),
+                    report.hardware.gpu_backends
+                );
                 println!("  Score      : {} pts", report.hardware.compute_score);
                 println!("  LAN NICs   :");
                 for nic in &report.lan_interfaces {

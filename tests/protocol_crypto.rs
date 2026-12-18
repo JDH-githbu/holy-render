@@ -52,7 +52,11 @@ async fn aead_stream_roundtrip_and_tamper_rejection() {
         other => panic!("unexpected msg1: {other:?}"),
     }
     match r2 {
-        WireMsg::BlobChunk { zstd_chunk, is_last, .. } => {
+        WireMsg::BlobChunk {
+            zstd_chunk,
+            is_last,
+            ..
+        } => {
             assert_eq!(zstd_chunk.len(), big_chunk.len());
             assert_eq!(zstd_chunk, big_chunk);
             assert!(is_last);
@@ -64,7 +68,9 @@ async fn aead_stream_roundtrip_and_tamper_rejection() {
     let (mut w_raw, mut r_raw) = tokio::io::duplex(4096);
     {
         let mut w = EncryptedWriter::new(&mut w_raw, &c2h);
-        w.send_frame(b"sensitive blender scene payload").await.unwrap();
+        w.send_frame(b"sensitive blender scene payload")
+            .await
+            .unwrap();
     }
     drop(w_raw);
     let mut wire_bytes = Vec::new();
@@ -78,7 +84,10 @@ async fn aead_stream_roundtrip_and_tamper_rejection() {
     drop(tampered_in);
 
     let mut tamper_reader = EncryptedReader::new(tampered_out, &c2h);
-    let err = tamper_reader.recv_frame().await.expect_err("tampered ciphertext must fail");
+    let err = tamper_reader
+        .recv_frame()
+        .await
+        .expect_err("tampered ciphertext must fail");
     assert!(
         err.to_string().to_lowercase().contains("decryption")
             || err.to_string().to_lowercase().contains("tampered"),
@@ -185,7 +194,11 @@ async fn real_tcp_handshake_rejects_wrong_token_and_wrong_cluster_id() {
         Duration::from_secs(3),
     )
     .await;
-    assert!(ok_conn.is_ok(), "valid handshake must succeed: {:?}", ok_conn.err());
+    assert!(
+        ok_conn.is_ok(),
+        "valid handshake must succeed: {:?}",
+        ok_conn.err()
+    );
 
     // 2. Wrong auth token MUST be rejected
     let mut bad_token = running.config.cluster.clone();

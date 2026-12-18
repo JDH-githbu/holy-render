@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
@@ -80,7 +79,7 @@ pub fn build_agent_kit_bytes_with_exe(cluster: &ClusterConfig, exe_path: &Path) 
 
         // 2. Baked zero-config pairing config (cluster_id, 256-bit auth_token, LAN/VPN host hints)
         let cluster_json = serde_json::to_string_pretty(cluster)? + "\n";
-        zip.start_file(CLUSTER_CONFIG_FILENAME, opts)?;
+        zip.start_file(CLUSTER_CONFIG_FILENAME, opts.unix_permissions(0o600))?;
         zip.write_all(cluster_json.as_bytes())?;
 
         // 3. Universal AI Agent instructions (covers Antigravity, Claude Code, Codex, Cursor, Windsurf, etc.)
@@ -134,17 +133,12 @@ pub fn build_agent_kit_bytes_with_exe(cluster: &ClusterConfig, exe_path: &Path) 
     Ok(buf.into_inner())
 }
 
-pub fn export_agent_kit_zip(cluster: &ClusterConfig, output_path: &Path) -> Result<(PathBuf, usize)> {
+pub fn export_agent_kit_zip(
+    cluster: &ClusterConfig,
+    output_path: &Path,
+) -> Result<(PathBuf, usize)> {
     let bytes = build_agent_kit_bytes(cluster)?;
-    if let Some(parent) = output_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let mut f = File::create(output_path)
-        .with_context(|| format!("Failed to create agent kit zip {}", output_path.display()))?;
-    f.write_all(&bytes)?;
-    f.flush()?;
+    crate::config::atomic_write(output_path, &bytes)?;
     let canon = crate::config::clean_canonical_path(output_path);
     Ok((canon, bytes.len()))
 }

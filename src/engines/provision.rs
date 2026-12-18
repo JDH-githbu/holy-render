@@ -41,10 +41,11 @@ pub fn detect_all_engines() -> Vec<EngineInstall> {
 
 pub fn find_best_engine(kind: &str, desired_version: Option<&str>) -> Option<EngineInstall> {
     let kind_l = kind.to_lowercase();
-    let candidates: Vec<EngineInstall> = detect_all_engines()
-        .into_iter()
-        .filter(|e| e.kind.eq_ignore_ascii_case(&kind_l))
-        .collect();
+    let candidates = match kind_l.as_str() {
+        "blender" => detect_blender_installs(),
+        "ffmpeg" => detect_ffmpeg_installs(),
+        _ => return None,
+    };
 
     if candidates.is_empty() {
         return None;
@@ -65,10 +66,8 @@ pub fn find_best_engine(kind: &str, desired_version: Option<&str>) -> Option<Eng
         }
     }
 
-    // Highest version first
-    let mut sorted = candidates;
-    sorted.sort_by(|a, b| version_tuple(&b.version).cmp(&version_tuple(&a.version)));
-    sorted.into_iter().next()
+    // dedup_and_probe already returns the newest version first.
+    candidates.into_iter().next()
 }
 
 pub fn major_minor(ver: &str) -> String {
@@ -92,6 +91,12 @@ fn version_tuple(ver: &str) -> (u32, u32, u32) {
     )
 }
 
+fn is_staging_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|v| v.to_str())
+        .is_some_and(|name| name.contains(".tmp-") || name.contains(".old-"))
+}
+
 pub fn detect_blender_installs() -> Vec<EngineInstall> {
     let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
 
@@ -101,7 +106,7 @@ pub fn detect_blender_installs() -> Vec<EngineInstall> {
         if let Ok(rd) = fs::read_dir(&managed_root) {
             for entry in rd.flatten() {
                 let p = entry.path();
-                if p.is_dir() {
+                if p.is_dir() && !is_staging_path(&p) {
                     let direct = p.join(blender_exe_name());
                     if direct.is_file() {
                         candidates.push((direct, true));
@@ -168,7 +173,12 @@ pub fn detect_ffmpeg_installs() -> Vec<EngineInstall> {
     // 1. Managed portable engines
     let managed_root = engines_dir();
     if managed_root.is_dir() {
-        for entry in walkdir::WalkDir::new(&managed_root).max_depth(4).into_iter().flatten() {
+        for entry in walkdir::WalkDir::new(&managed_root)
+            .max_depth(4)
+            .into_iter()
+            .filter_entry(|e| !is_staging_path(e.path()))
+            .flatten()
+        {
             if entry.file_type().is_file()
                 && entry
                     .file_name()
@@ -210,7 +220,11 @@ pub fn detect_ffmpeg_installs() -> Vec<EngineInstall> {
 }
 
 pub fn find_ffprobe_for(ffmpeg_exe: &Path) -> Option<PathBuf> {
-    let name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+    let name = if cfg!(windows) {
+        "ffprobe.exe"
+    } else {
+        "ffprobe"
+    };
     if let Some(parent) = ffmpeg_exe.parent() {
         let sibling = parent.join(name);
         if sibling.is_file() {
@@ -220,11 +234,7 @@ pub fn find_ffprobe_for(ffmpeg_exe: &Path) -> Option<PathBuf> {
     find_on_path(name)
 }
 
-fn dedup_and_probe<F>(
-    candidates: Vec<(PathBuf, bool)>,
-    kind: &str,
-    probe: F,
-) -> Vec<EngineInstall>
+fn dedup_and_probe<F>(candidates: Vec<(PathBuf, bool)>, kind: &str, probe: F) -> Vec<EngineInstall>
 where
     F: Fn(&Path) -> String,
 {
@@ -244,7 +254,7 @@ where
             managed,
         });
     }
-    out.sort_by(|a, b| version_tuple(&b.version).cmp(&version_tuple(&a.version)));
+    out.sort_by_key(|entry| std::cmp::Reverse(version_tuple(&entry.version)));
     out
 }
 
@@ -277,11 +287,19 @@ fn probe_ffmpeg_version(exe: &Path) -> String {
 }
 
 fn blender_exe_name() -> &'static str {
-    if cfg!(windows) { "blender.exe" } else { "blender" }
+    if cfg!(windows) {
+        "blender.exe"
+    } else {
+        "blender"
+    }
 }
 
 fn ffmpeg_exe_name() -> &'static str {
-    if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" }
+    if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    }
 }
 
 pub fn find_on_path(bin: &str) -> Option<PathBuf> {
@@ -302,9 +320,18 @@ fn detect_registry_exe(display_match: &str, exe_name: &str) -> Vec<PathBuf> {
 
     let mut out = Vec::new();
     let hives = [
-        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
-        (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
-        (HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
     ];
     let needle = display_match.to_lowercase();
 
@@ -349,7 +376,7 @@ pub async fn ensure_engine(
     }
 
     // Fast path without taking download lock
-    if let Some(existing) = find_matching_existing(&kind_l, desired_version, allow_download) {
+    if let Some(existing) = find_matching_existing(&kind_l, desired_version).await? {
         return Ok(existing);
     }
 
@@ -362,46 +389,43 @@ pub async fn ensure_engine(
         );
     }
 
-    // Singleflight lock per (engine, series) so 8 concurrent tasks never race on the same download/extract!
-    let lock_key = format!(
-        "{kind_l}:{}",
-        desired_version.map(major_minor).unwrap_or_else(|| "latest".into())
-    );
-    let lock = engine_lock_for(&lock_key);
+    // "latest" and a specific series can resolve to the same install directory.
+    if !matches!(kind_l.as_str(), "blender" | "ffmpeg") {
+        bail!("Unsupported engine '{kind_l}'");
+    }
+    let lock = engine_lock_for(&kind_l);
     let _guard = lock.lock().await;
 
     // Double-check after acquiring lock in case an earlier waiter just finished installing it
-    if let Some(existing) = find_matching_existing(&kind_l, desired_version, allow_download) {
+    if let Some(existing) = find_matching_existing(&kind_l, desired_version).await? {
         return Ok(existing);
     }
 
     match kind_l.as_str() {
         "blender" => install_portable_blender(desired_version).await,
         "ffmpeg" => install_portable_ffmpeg().await,
-        other => bail!("Auto-provisioning is only supported for 'blender' and 'ffmpeg', not '{other}'"),
+        other => {
+            bail!("Auto-provisioning is only supported for 'blender' and 'ffmpeg', not '{other}'")
+        }
     }
 }
 
-fn find_matching_existing(
-    kind_l: &str,
-    desired_version: Option<&str>,
-    allow_download: bool,
-) -> Option<EngineInstall> {
-    let existing = find_best_engine(kind_l, desired_version)?;
-    let matches_desired = match (kind_l, desired_version) {
-        // An installed Blender that is equal OR newer than the `.blend` file_version can open it cleanly;
-        // never force a 4.3 Host to downgrade/download an older 3.6!
-        ("blender", Some(dv)) => {
-            major_minor(&existing.version) == major_minor(dv)
-                || version_tuple(&existing.version) >= version_tuple(dv)
-        }
-        _ => true,
-    };
-    if matches_desired || !allow_download {
-        Some(existing)
-    } else {
-        None
-    }
+async fn find_matching_existing(
+    kind: &str,
+    version: Option<&str>,
+) -> Result<Option<EngineInstall>> {
+    let kind = kind.to_owned();
+    let version = version.map(str::to_owned);
+    Ok(tokio::task::spawn_blocking(move || {
+        find_best_engine(&kind, version.as_deref()).filter(|engine| {
+            kind != "blender"
+                || version.as_deref().is_none_or(|v| {
+                    version_tuple(&engine.version) >= version_tuple(v)
+                        || major_minor(&engine.version) == major_minor(v)
+                })
+        })
+    })
+    .await?)
 }
 
 /// Download and verify official portable Windows Blender `.zip` from download.blender.org.
@@ -411,7 +435,9 @@ pub async fn install_portable_blender(desired_version: Option<&str>) -> Result<E
     }
 
     let client = reqwest::Client::builder()
-        .user_agent("holy-render/0.1")
+        .user_agent(concat!("holy-render/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
         .build()?;
 
     let target_series = match desired_version {
@@ -421,6 +447,12 @@ pub async fn install_portable_blender(desired_version: Option<&str>) -> Result<E
             .unwrap_or_else(|_| "4.3".to_string()),
     };
 
+    if !target_series
+        .split_once('.')
+        .is_some_and(|(a, b)| a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok())
+    {
+        bail!("Expected a numeric Blender version, such as 4.3");
+    }
     let release_index_url = format!("https://download.blender.org/release/Blender{target_series}/");
     info!("Querying official Blender release index: {release_index_url}");
     let html = client
@@ -440,7 +472,7 @@ pub async fn install_portable_blender(desired_version: Option<&str>) -> Result<E
     if matches.is_empty() {
         bail!("Could not find a windows-x64.zip release at {release_index_url}");
     }
-    matches.sort_by(|a, b| version_tuple(&b.1).cmp(&version_tuple(&a.1)));
+    matches.sort_by_key(|entry| std::cmp::Reverse(version_tuple(&entry.1)));
     let (zip_name, full_version) = matches.remove(0);
 
     // Fetch official .sha256 file if published alongside the release
@@ -449,18 +481,22 @@ pub async fn install_portable_blender(desired_version: Option<&str>) -> Result<E
 
     let download_url = format!("{release_index_url}{zip_name}");
     let dest_root = engines_dir().join(format!("blender-{full_version}"));
-    let zip_tmp = engines_dir().join(format!("{zip_name}.download"));
+    let zip_tmp = engines_dir().join(format!("{zip_name}.{}.download", uuid::Uuid::new_v4()));
     fs::create_dir_all(engines_dir())?;
 
     info!("Downloading Blender {full_version} from {download_url} ...");
     download_and_verify(&client, &download_url, &zip_tmp, expected_sha256.as_deref()).await?;
 
-    info!("Extracting Blender {full_version} into {} ...", dest_root.display());
-    let zip_c = zip_tmp.clone();
+    info!(
+        "Extracting Blender {full_version} into {} ...",
+        dest_root.display()
+    );
+    let zip_c = tempfile::TempPath::try_from_path(zip_tmp)?;
     let dest_c = dest_root.clone();
-    tokio::task::spawn_blocking(move || extract_zip_archive(&zip_c, &dest_c))
-        .await??;
-    let _ = fs::remove_file(&zip_tmp);
+    tokio::task::spawn_blocking(move || {
+        extract_validated(&zip_c, &dest_c, None::<fn(&Path) -> bool>, &["blender.exe"])
+    })
+    .await??;
 
     let found = find_best_engine("blender", Some(&full_version))
         .context("Blender extracted, but blender.exe was not located inside archive")?;
@@ -477,7 +513,7 @@ async fn resolve_latest_blender_series(client: &reqwest::Client) -> Result<Strin
         .await?;
     let re = Regex::new(r#"href="Blender(\d+\.\d+)/""#)?;
     let mut series: Vec<String> = re.captures_iter(&html).map(|c| c[1].to_string()).collect();
-    series.sort_by(|a, b| version_tuple(b).cmp(&version_tuple(a)));
+    series.sort_by_key(|v| std::cmp::Reverse(version_tuple(v)));
     series
         .into_iter()
         .next()
@@ -491,7 +527,9 @@ pub async fn install_portable_ffmpeg() -> Result<EngineInstall> {
     }
 
     let client = reqwest::Client::builder()
-        .user_agent("holy-render/0.1")
+        .user_agent(concat!("holy-render/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
         .build()?;
 
     let download_url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
@@ -501,11 +539,7 @@ pub async fn install_portable_ffmpeg() -> Result<EngineInstall> {
         .send()
         .await
         .ok()
-        .filter(|r| r.status().is_success())
-        .and_then(|r| {
-            // Async read below handled separately
-            Some(r)
-        });
+        .filter(|r| r.status().is_success());
     let sha_hex = match expected_sha256 {
         Some(resp) => resp
             .text()
@@ -517,20 +551,17 @@ pub async fn install_portable_ffmpeg() -> Result<EngineInstall> {
     };
 
     let dest_root = engines_dir().join("ffmpeg-portable");
-    let zip_tmp = engines_dir().join("ffmpeg-release-essentials.zip.download");
+    let zip_tmp = engines_dir().join(format!("ffmpeg-{}.zip.download", uuid::Uuid::new_v4()));
     fs::create_dir_all(engines_dir())?;
 
     info!("Downloading portable FFmpeg from {download_url} ...");
     download_and_verify(&client, download_url, &zip_tmp, sha_hex.as_deref()).await?;
 
-    if dest_root.exists() {
-        let _ = fs::remove_dir_all(&dest_root);
-    }
     // Only extract FFmpeg executables (ffmpeg.exe / ffprobe.exe / ffplay.exe) — skip hundreds of doc/preset files!
-    let zip_c = zip_tmp.clone();
+    let zip_c = tempfile::TempPath::try_from_path(zip_tmp)?;
     let dest_c = dest_root.clone();
     tokio::task::spawn_blocking(move || {
-        extract_zip_archive_filtered(
+        extract_validated(
             &zip_c,
             &dest_c,
             Some(|rel: &Path| {
@@ -539,10 +570,10 @@ pub async fn install_portable_ffmpeg() -> Result<EngineInstall> {
                     .map(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("dll"))
                     .unwrap_or(false)
             }),
+            &["ffmpeg.exe", "ffprobe.exe"],
         )
     })
     .await??;
-    let _ = fs::remove_file(&zip_tmp);
 
     find_best_engine("ffmpeg", None)
         .context("FFmpeg extracted, but ffmpeg.exe was not located inside archive")
@@ -593,45 +624,33 @@ pub async fn download_and_verify(
         ),
     };
 
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    // Probe HEAD for Content-Length & Accept-Ranges to enable 8-way parallel Range download!
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let tmp = tempfile::Builder::new()
+        .prefix("engine.part-")
+        .tempfile_in(parent)?
+        .into_temp_path();
     let range_info = probe_range_support(client, url).await;
     let t0 = Instant::now();
 
     let actual_sha = if let Some(total_len) = range_info.filter(|&len| len >= 4 * 1024 * 1024) {
-        if let Err(e) = download_parallel_ranges(client, url, dest, total_len, 8, t0).await {
-            let _ = fs::remove_file(dest);
-            return Err(e);
-        }
-        let dest_c = dest.to_path_buf();
-        match tokio::task::spawn_blocking(move || sha256_file_buffered(&dest_c)).await? {
-            Ok(sha) => sha,
-            Err(e) => {
-                let _ = fs::remove_file(dest);
-                return Err(e);
-            }
-        }
+        download_parallel_ranges(client, url, &tmp, total_len, 8, t0).await?;
+        let path = tmp.to_path_buf();
+        tokio::task::spawn_blocking(move || sha256_file_buffered(&path)).await??
     } else {
-        match download_single_stream(client, url, dest, t0).await {
-            Ok(sha) => sha,
-            Err(e) => {
-                let _ = fs::remove_file(dest);
-                return Err(e);
-            }
-        }
+        download_single_stream(client, url, &tmp, t0).await?
     };
-
     if let Some(expected_hex) = expected {
         if !actual_sha.eq_ignore_ascii_case(&expected_hex) {
-            let _ = fs::remove_file(dest);
             bail!(
                 "SHA256 verification failed for {url}: expected {expected_hex}, got {actual_sha}"
             );
         }
     }
+    tmp.persist(dest)?;
     Ok(())
 }
 
@@ -677,11 +696,11 @@ async fn download_parallel_ranges(
     };
 
     let workers = concurrency.clamp(1, 8);
-    let chunk_size = (total_len + workers - 1) / workers;
+    let chunk_size = total_len.div_ceil(workers);
     let downloaded = Arc::new(AtomicU64::new(0));
     let last_report = Arc::new(StdMutex::new(Instant::now()));
 
-    let mut handles = Vec::new();
+    let mut handles = tokio::task::JoinSet::new();
     for i in 0..workers {
         let start = i * chunk_size;
         if start >= total_len {
@@ -695,7 +714,7 @@ async fn download_parallel_ranges(
         let dl_c = Arc::clone(&downloaded);
         let rep_c = Arc::clone(&last_report);
 
-        handles.push(tokio::spawn(async move {
+        handles.spawn(async move {
             let resp = client_c
                 .get(&url_c)
                 .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
@@ -711,6 +730,11 @@ async fn download_parallel_ranges(
                 );
             }
 
+            if let Some(range) = resp.headers().get(reqwest::header::CONTENT_RANGE) {
+                if range.to_str()? != format!("bytes {start}-{end}/{total_len}") {
+                    bail!("Unexpected Content-Range for {start}-{end}");
+                }
+            }
             let mut stream = resp.bytes_stream();
             let mut offset = start;
             let mut range_received = 0u64;
@@ -750,11 +774,11 @@ async fn download_parallel_ranges(
                 tokio::task::spawn_blocking(move || write_all_at(&f, write_off, &data)).await??;
             }
             Ok::<(), anyhow::Error>(())
-        }));
+        });
     }
 
-    for h in handles {
-        h.await??;
+    while let Some(result) = handles.join_next().await {
+        result??;
     }
     drop(shared_file);
     eprintln!(
@@ -886,6 +910,18 @@ pub fn extract_zip_archive_filtered<F>(
 where
     F: Fn(&Path) -> bool + Sync,
 {
+    extract_validated(zip_path, dest_dir, filter, &[])
+}
+
+fn extract_validated<F>(
+    zip_path: &Path,
+    dest_dir: &Path,
+    filter: Option<F>,
+    required: &[&str],
+) -> Result<()>
+where
+    F: Fn(&Path) -> bool + Sync,
+{
     let parent = dest_dir
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -899,17 +935,45 @@ where
     let stage_dir = parent.join(format!("{leaf}.tmp-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&stage_dir)?;
 
-    let extract_res = extract_into_dir_parallel(zip_path, &stage_dir, filter);
+    let extract_res = extract_into_dir_parallel(zip_path, &stage_dir, filter).and_then(|()| {
+        if required.is_empty() {
+            return Ok(());
+        }
+        let has_tools = walkdir::WalkDir::new(&stage_dir)
+            .max_depth(3)
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.file_type().is_dir())
+            .any(|entry| {
+                required.iter().all(|exe| {
+                    entry
+                        .path()
+                        .join(exe)
+                        .metadata()
+                        .is_ok_and(|meta| meta.is_file() && meta.len() != 0)
+                })
+            });
+        if !has_tools {
+            bail!(
+                "Engine archive is missing required executables: {}",
+                required.join(", ")
+            );
+        }
+        Ok(())
+    });
     if let Err(e) = extract_res {
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(e);
     }
 
-    // Commit atomically into `dest_dir`
+    // Stage completely, then swap directories with rollback on rename failure.
     if dest_dir.exists() {
         // Move old target aside before swap so we don't leave partial state
         let old_dir = parent.join(format!("{leaf}.old-{}", uuid::Uuid::new_v4()));
-        let _ = fs::rename(dest_dir, &old_dir);
+        if let Err(e) = fs::rename(dest_dir, &old_dir) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(e.into());
+        }
         if let Err(e) = fs::rename(&stage_dir, dest_dir) {
             let _ = fs::rename(&old_dir, dest_dir);
             let _ = fs::remove_dir_all(&stage_dir);
@@ -937,9 +1001,10 @@ where
         let mut archive = zip::ZipArchive::new(BufReader::with_capacity(256 * 1024, file))?;
         for i in 0..archive.len() {
             let entry = archive.by_index_raw(i)?;
-            let Some(enclosed) = entry.enclosed_name() else {
-                continue;
-            };
+            let enclosed = entry.enclosed_name().context("Unsafe archive entry path")?;
+            if entry.is_symlink() {
+                bail!("Symbolic links are not supported in portable engine archives");
+            }
             if entry.is_dir() {
                 if filter.is_none() {
                     dirs.insert(target_dir.join(enclosed));
@@ -965,7 +1030,7 @@ where
 
     let total_files = file_indices.len();
     if total_files == 0 {
-        return Ok(());
+        bail!("Archive contained no matching files");
     }
 
     let num_threads = std::thread::available_parallelism()
@@ -1002,14 +1067,12 @@ where
                         }
                         let idx = indices_ref[pos];
                         let mut entry = archive.by_index(idx)?;
-                        let Some(enclosed) = entry.enclosed_name() else {
-                            continue;
-                        };
+                        let enclosed = entry.enclosed_name().context("Unsafe archive entry path")?;
                         #[cfg(unix)]
                         let unix_mode = entry.unix_mode();
 
                         let out_path = target_dir.join(enclosed);
-                        let out_file = File::create(&out_path)?;
+                        let out_file = File::create_new(&out_path)?;
                         let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
                         loop {
                             let n = entry.read(&mut copy_buf)?;
@@ -1024,11 +1087,11 @@ where
                         #[cfg(unix)]
                         if let Some(mode) = unix_mode {
                             use std::os::unix::fs::PermissionsExt;
-                            let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode));
+                            fs::set_permissions(&out_path, fs::Permissions::from_mode(mode & 0o755))?;
                         }
 
                         let d = done_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                        if total_files >= 500 && d % 250 == 0 {
+                        if total_files >= 500 && d.is_multiple_of(250) {
                             if let Ok(mut g) = rep_ref.try_lock() {
                                 if g.elapsed() >= Duration::from_secs(2) {
                                     *g = Instant::now();
@@ -1062,4 +1125,32 @@ where
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_engine_component_keeps_the_existing_installation() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("partial.zip");
+        let dest = temp.path().join("installed");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("ffmpeg.exe"), b"previous").unwrap();
+        let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+        zip.start_file("bin/ffmpeg.exe", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"new").unwrap();
+        zip.finish().unwrap();
+        assert!(extract_validated(
+            &archive,
+            &dest,
+            None::<fn(&Path) -> bool>,
+            &["ffmpeg.exe", "ffprobe.exe"]
+        )
+        .is_err());
+        assert_eq!(fs::read(dest.join("ffmpeg.exe")).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+    }
 }

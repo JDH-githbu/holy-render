@@ -95,8 +95,15 @@ async fn e2e_collaborative_render_and_cas_dedup_over_real_encrypted_tcp() {
     assert!(summary1.ok);
     assert_eq!(summary1.total_tasks, 6);
     assert_eq!(summary1.output_files.len(), 6);
-    assert!(summary1.cas_uploaded_bytes > 0, "first run must upload missing blob");
-    assert_eq!(summary1.workers.len(), 2, "must have both host and local workers");
+    assert!(
+        summary1.cas_uploaded_bytes > 0,
+        "first run must upload missing blob"
+    );
+    assert_eq!(
+        summary1.workers.len(),
+        2,
+        "must have both host and local workers"
+    );
     let host_tasks = summary1
         .workers
         .iter()
@@ -111,7 +118,10 @@ async fn e2e_collaborative_render_and_cas_dedup_over_real_encrypted_tcp() {
         .tasks_completed;
     assert_eq!(host_tasks + local_tasks, 6);
     assert!(host_tasks >= 1, "remote host must execute real tasks");
-    assert!(local_tasks >= 1, "local worker must execute real tasks alongside host");
+    assert!(
+        local_tasks >= 1,
+        "local worker must execute real tasks alongside host"
+    );
 
     // Verify exact contents of all 6 rendered outputs
     for f in 1..=6 {
@@ -177,6 +187,32 @@ async fn e2e_collaborative_render_and_cas_dedup_over_real_encrypted_tcp() {
         .await
         .unwrap();
     assert!(html.contains("Holy Render"));
+    assert!(html.contains(running.hub.token()));
+    assert!(!html.contains("?token="));
+    let dashboard = format!("http://127.0.0.1:{}", dash_addr.port());
+    let lan = http
+        .get(&dashboard)
+        .header("host", "render-host.local")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lan.headers()["cache-control"], "no-store");
+    assert!(!lan.text().await.unwrap().contains(running.hub.token()));
+    let forbidden = http
+        .get(format!("{dashboard}/api/export-kit"))
+        .header("host", "render-host.local")
+        .header("x-holy-token", running.hub.token())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), 403);
+    let cross_origin = http
+        .get(format!("{dashboard}/ws"))
+        .header("origin", "https://other.invalid")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_origin.status(), 403);
 
     let status_json: serde_json::Value = http
         .get(format!("http://127.0.0.1:{}/api/status", dash_addr.port()))
@@ -201,7 +237,10 @@ async fn e2e_collaborative_render_and_cas_dedup_over_real_encrypted_tcp() {
 
     // Security: /api/export-kit and /api/engines/install MUST return 403 Forbidden without token!
     let unauth_kit = http
-        .get(format!("http://127.0.0.1:{}/api/export-kit", dash_addr.port()))
+        .get(format!(
+            "http://127.0.0.1:{}/api/export-kit",
+            dash_addr.port()
+        ))
         .send()
         .await
         .unwrap();
@@ -212,7 +251,10 @@ async fn e2e_collaborative_render_and_cas_dedup_over_real_encrypted_tcp() {
     );
 
     let unauth_install = http
-        .post(format!("http://127.0.0.1:{}/api/engines/install", dash_addr.port()))
+        .post(format!(
+            "http://127.0.0.1:{}/api/engines/install",
+            dash_addr.port()
+        ))
         .json(&serde_json::json!({ "engine": "ffmpeg" }))
         .send()
         .await
@@ -235,17 +277,26 @@ async fn e2e_collaborative_render_and_cas_dedup_over_real_encrypted_tcp() {
         .unwrap();
     assert_eq!(kit_resp.status(), 200);
     let zip_bytes = kit_resp.bytes().await.unwrap();
-    assert!(zip_bytes.starts_with(b"PK"), "/api/export-kit must serve a valid ZIP file");
+    assert!(
+        zip_bytes.starts_with(b"PK"),
+        "/api/export-kit must serve a valid ZIP file"
+    );
 
     // Verify /api/preview serves PNG bytes after preview update without bloating WS
-    running.hub.set_preview_png(vec![0x89, b'P', b'N', b'G'], "Frame 1".into()).await;
+    running
+        .hub
+        .set_preview_png(vec![0x89, b'P', b'N', b'G'], "Frame 1".into())
+        .await;
     let prev_resp = http
         .get(format!("http://127.0.0.1:{}/api/preview", dash_addr.port()))
         .send()
         .await
         .unwrap();
     assert_eq!(prev_resp.status(), 200);
-    assert_eq!(prev_resp.bytes().await.unwrap().as_ref(), &[0x89, b'P', b'N', b'G']);
+    assert_eq!(
+        prev_resp.bytes().await.unwrap().as_ref(),
+        &[0x89, b'P', b'N', b'G']
+    );
 
     running.shutdown();
 }
@@ -409,11 +460,19 @@ async fn e2e_multi_host_n_to_n_cluster_collaborative_render() {
     .expect("3-node cluster render must succeed");
 
     assert!(summary.ok);
-    assert_eq!(summary.workers.len(), 3, "must connect to BOTH hosts + local worker");
+    assert_eq!(
+        summary.workers.len(),
+        3,
+        "must connect to BOTH hosts + local worker"
+    );
     assert_eq!(summary.total_tasks, 9);
     let total_completed: usize = summary.workers.iter().map(|w| w.tasks_completed).sum();
     assert_eq!(total_completed, 9);
-    let active_workers = summary.workers.iter().filter(|w| w.tasks_completed > 0).count();
+    let active_workers = summary
+        .workers
+        .iter()
+        .filter(|w| w.tasks_completed > 0)
+        .count();
     assert!(
         active_workers >= 2,
         "multiple nodes in the 3-node cluster must actively render frames"
@@ -469,16 +528,32 @@ async fn e2e_real_binary_zip_kit_zero_config_connect_legacy_cli_and_mcp_stdio() 
     extract_zip_archive(&zip_path, &laptop_dir).unwrap();
 
     for expected_file in [
-        if cfg!(windows) { "holy-render.exe" } else { "holy-render" },
+        if cfg!(windows) {
+            "holy-render.exe"
+        } else {
+            "holy-render"
+        },
         "holy-render.cluster.json",
         "AGENT.md",
         "AGENTS.md",
         "CLAUDE.md",
         "SKILL.md",
         "mcp-config.json",
-        "Setup-AI-Agent.bat",
-        "Check-Connection.bat",
-        "Start-Host.bat",
+        if cfg!(windows) {
+            "Setup-AI-Agent.bat"
+        } else {
+            "setup-ai-agent.sh"
+        },
+        if cfg!(windows) {
+            "Check-Connection.bat"
+        } else {
+            "check-connection.sh"
+        },
+        if cfg!(windows) {
+            "Start-Host.bat"
+        } else {
+            "start-host.sh"
+        },
         "README.md",
     ] {
         assert!(
@@ -583,11 +658,13 @@ async fn e2e_real_binary_zip_kit_zero_config_connect_legacy_cli_and_mcp_stdio() 
         String::from_utf8_lossy(&mcp_out.stderr)
     );
     let stdout_str = String::from_utf8_lossy(&mcp_out.stdout);
-    let resp_lines: Vec<serde_json::Value> = stdout_str
+    let mut resp_lines: Vec<serde_json::Value> = stdout_str
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).expect("valid JSON-RPC line"))
         .collect();
+    // MCP requests run concurrently. Correlate responses by ID.
+    resp_lines.sort_by_key(|resp| resp["id"].as_u64());
     assert_eq!(resp_lines.len(), 2);
     assert_eq!(resp_lines[0]["id"], 1);
     assert_eq!(resp_lines[0]["result"]["serverInfo"]["name"], "holy-render");
@@ -638,8 +715,10 @@ async fn e2e_large_multichunk_artifact_streaming_and_custom_policy_guard() {
     // Generate 5 MiB incompressible deterministic random bytes as input & copy it out as rendered artifact
     let mut big_payload = vec![0u8; 5 * 1024 * 1024];
     let mut state: u64 = 0x1234_5678_9ABC_DEF0;
-    for chunk in big_payload.chunks_exact_mut(8) {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    for chunk in big_payload.as_chunks_mut::<8>().0 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         chunk.copy_from_slice(&state.to_le_bytes());
     }
     let expected_hash = blake3::hash(&big_payload).to_hex().to_string();
@@ -767,15 +846,26 @@ async fn e2e_fast_discovery_ignores_dead_blackhole_hints_and_host_config_keeps_p
 
     // 1. Verify HostConfig::load_or_init preserves custom ports when CLI overrides are None
     let hc_path = tmp.path().join("host.json");
-    let (cfg1, _) = HostConfig::load_or_init(Some(&hc_path), Some(48111), Some(48112), Some(48113), None).unwrap();
+    let (cfg1, _) =
+        HostConfig::load_or_init(Some(&hc_path), Some(48111), Some(48112), Some(48113), None)
+            .unwrap();
     assert_eq!(cfg1.cluster.tcp_port, 48111);
     assert_eq!(cfg1.cluster.discovery_port, 48112);
     assert_eq!(cfg1.dashboard_port, 48113);
 
     let (cfg2, _) = HostConfig::load_or_init(Some(&hc_path), None, None, None, None).unwrap();
-    assert_eq!(cfg2.cluster.tcp_port, 48111, "custom TCP port in host.json must be preserved");
-    assert_eq!(cfg2.cluster.discovery_port, 48112, "custom UDP port in host.json must be preserved");
-    assert_eq!(cfg2.dashboard_port, 48113, "custom dashboard port in host.json must be preserved");
+    assert_eq!(
+        cfg2.cluster.tcp_port, 48111,
+        "custom TCP port in host.json must be preserved"
+    );
+    assert_eq!(
+        cfg2.cluster.discovery_port, 48112,
+        "custom UDP port in host.json must be preserved"
+    );
+    assert_eq!(
+        cfg2.dashboard_port, 48113,
+        "custom dashboard port in host.json must be preserved"
+    );
 
     // 2. Verify discovery connects rapidly even with unreachable blackhole RFC-5737 IPs in host_hints!
     let mut cluster = ClusterConfig::new_random(0, 0);
@@ -800,8 +890,8 @@ async fn e2e_fast_discovery_ignores_dead_blackhole_hints_and_host_config_keeps_p
 
     let mut noisy_cluster = running.config.cluster.clone();
     noisy_cluster.host_hints = vec![
-        "192.0.2.1:47920".to_string(),     // RFC-5737 blackhole IP (drops SYN)
-        "198.51.100.1:47920".to_string(),  // RFC-5737 blackhole IP (drops SYN)
+        "192.0.2.1:47920".to_string(),    // RFC-5737 blackhole IP (drops SYN)
+        "198.51.100.1:47920".to_string(), // RFC-5737 blackhole IP (drops SYN)
         format!("127.0.0.1:{}", running.tcp_addr.port()),
     ];
 
@@ -930,9 +1020,15 @@ async fn e2e_parallel_http_range_download_and_fail_closed_sha256() {
     );
     assert_eq!(fs::read(&ok_dest).unwrap(), payload);
 
+    // A failed refresh must not destroy a previously verified download.
+    let bad_sha = "0".repeat(64);
+    assert!(download_and_verify(&client, &url, &ok_dest, Some(&bad_sha))
+        .await
+        .is_err());
+    assert_eq!(fs::read(&ok_dest).unwrap(), payload);
+
     // 3. Wrong SHA-256 MUST fail and delete the corrupted file
     let bad_dest = tmp.path().join("bad.zip");
-    let bad_sha = "0".repeat(64);
     assert!(
         download_and_verify(&client, &url, &bad_dest, Some(&bad_sha))
             .await
@@ -1095,8 +1191,14 @@ async fn e2e_two_concurrent_clients_same_host_semaphore_no_dir_collision_and_orp
     .unwrap();
 
     // Verify startup orphan sweep cleaned up both leftovers!
-    assert!(!orphan_task_dir.exists(), "orphan task-* dir must be cleaned on startup");
-    assert!(!orphan_part.exists(), "orphan .part-* blob must be cleaned on startup");
+    assert!(
+        !orphan_task_dir.exists(),
+        "orphan task-* dir must be cleaned on startup"
+    );
+    assert!(
+        !orphan_part.exists(),
+        "orphan .part-* blob must be cleaned on startup"
+    );
 
     let mut cfg = running.config.cluster.clone();
     cfg.host_hints = vec![format!("127.0.0.1:{}", running.tcp_addr.port())];
@@ -1139,8 +1241,14 @@ async fn e2e_two_concurrent_clients_same_host_semaphore_no_dir_collision_and_orp
     };
 
     let (r1, r2) = tokio::join!(
-        run_distributed_render(std::slice::from_ref(&cfg_path), make_opts(in1, out1.clone())),
-        run_distributed_render(std::slice::from_ref(&cfg_path), make_opts(in2, out2.clone())),
+        run_distributed_render(
+            std::slice::from_ref(&cfg_path),
+            make_opts(in1, out1.clone())
+        ),
+        run_distributed_render(
+            std::slice::from_ref(&cfg_path),
+            make_opts(in2, out2.clone())
+        ),
     );
 
     let s1 = r1.expect("concurrent client 1 must succeed without dir collision");
@@ -1193,7 +1301,8 @@ async fn e2e_parallel_range_download_seek_write_and_rejects_range_overflow() {
                         if let Some(spec) = r.strip_prefix("bytes=") {
                             if let Some((a, b)) = spec.split_once('-') {
                                 let start: usize = a.parse().unwrap_or(0);
-                                let end: usize = b.parse().unwrap_or(data.len() - 1).min(data.len() - 1);
+                                let end: usize =
+                                    b.parse().unwrap_or(data.len() - 1).min(data.len() - 1);
                                 let slice = data[start..=end].to_vec();
                                 return (
                                     StatusCode::PARTIAL_CONTENT,
@@ -1312,11 +1421,27 @@ async fn e2e_resilient_sync_manifest_and_sticky_dashboard_active_job() {
         0,
     );
     hub.record_task_state(
-        "job-beta", "custom", "Beta", 2, "t1", "F1", "running", Some("H".into()), Some("host".into()),
+        "job-beta",
+        "custom",
+        "Beta",
+        2,
+        "t1",
+        "F1",
+        "running",
+        Some("H".into()),
+        Some("host".into()),
     )
     .await;
     hub.record_task_state(
-        "job-alpha", "custom", "Alpha", 2, "t1", "F1", "running", Some("H".into()), Some("host".into()),
+        "job-alpha",
+        "custom",
+        "Alpha",
+        2,
+        "t1",
+        "F1",
+        "running",
+        Some("H".into()),
+        Some("host".into()),
     )
     .await;
     {
@@ -1393,9 +1518,12 @@ async fn e2e_resilient_sync_manifest_and_sticky_dashboard_active_job() {
             };
             let exp = compute_client_proof(&auth_key_b, &cid_b, &host_nonce, &client_nonce);
             assert!(constant_time_eq(&client_proof, &exp));
-            write_plain_frame(&mut wr, &bincode_serialize(&HandshakeMsg::AuthAccepted).unwrap())
-                .await
-                .unwrap();
+            write_plain_frame(
+                &mut wr,
+                &bincode_serialize(&HandshakeMsg::AuthAccepted).unwrap(),
+            )
+            .await
+            .unwrap();
             let (c2h, _) = derive_session_keys(&auth_key_b, &client_nonce, &host_nonce);
             let mut enc_rd = EncryptedReader::new(rd, &c2h);
             // Wait for CheckBlobs from sync_manifest, then drop connection abruptly!
@@ -1419,40 +1547,48 @@ async fn e2e_resilient_sync_manifest_and_sticky_dashboard_active_job() {
     fs::write(&proj, "SURVIVE-ONE-DEAD-HOST").unwrap();
     let out_dir = tmp.path().join("resilient_out");
 
-    let summary = run_distributed_render(
-        &[path_a, path_b],
-        RenderOptions {
-            path: proj,
-            sync_dir: None,
-            out_dir: out_dir.clone(),
-            engine: Some("custom".into()),
-            frames: Some("1-3".into()),
-            split_mode: SplitMode::Frames,
-            local_mode: LocalMode::Off, // force remote-only so Host A MUST carry the job!
-            samples: None,
-            device: "auto".into(),
-            format: Some("txt".into()),
-            res_x: None,
-            res_y: None,
-            to_video: None,
-            fps: None,
-            ffmpeg_codec: "auto".into(),
-            crf: 20,
-            custom_cmd: Some(custom_render_cmd()),
-            custom_preset: None,
-            auto_provision: false,
-            pack_assets: false,
-            require_remote: true,
-            timeout_secs: 4,
-            explicit_hosts: Vec::new(),
-            ndjson_progress: false,
-        },
+    let summary = tokio::time::timeout(
+        std::time::Duration::from_secs(22),
+        run_distributed_render(
+            &[path_a, path_b],
+            RenderOptions {
+                path: proj,
+                sync_dir: None,
+                out_dir: out_dir.clone(),
+                engine: Some("custom".into()),
+                frames: Some("1-3".into()),
+                split_mode: SplitMode::Frames,
+                local_mode: LocalMode::Off, // force remote-only so Host A MUST carry the job!
+                samples: None,
+                device: "auto".into(),
+                format: Some("txt".into()),
+                res_x: None,
+                res_y: None,
+                to_video: None,
+                fps: None,
+                ffmpeg_codec: "auto".into(),
+                crf: 20,
+                custom_cmd: Some(custom_render_cmd()),
+                custom_preset: None,
+                auto_provision: false,
+                pack_assets: false,
+                require_remote: true,
+                timeout_secs: 4,
+                explicit_hosts: Vec::new(),
+                ndjson_progress: false,
+            },
+        ),
     )
     .await
+    .expect("disconnect must wake the CheckBlobs waiter before the 30s RPC timeout")
     .expect("render MUST succeed on healthy Host A even when Host B dies during sync_manifest");
 
     assert!(summary.ok);
-    assert_eq!(summary.workers.len(), 1, "only healthy Host A should remain in workers");
+    assert_eq!(
+        summary.workers.len(),
+        1,
+        "only healthy Host A should remain in workers"
+    );
     for f in 1..=3 {
         let c = fs::read_to_string(out_dir.join(format!("frame_{f:04}.txt"))).unwrap();
         assert!(c.contains(&format!("FRAME={f}|DATA=SURVIVE-ONE-DEAD-HOST")));

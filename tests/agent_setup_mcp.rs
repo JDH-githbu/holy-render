@@ -1,8 +1,6 @@
 use std::fs;
 
-use holy_render::agent_setup::{
-    inspect_targets, run_batch_setup, EnvRoots, MCP_SERVER_NAME,
-};
+use holy_render::agent_setup::{inspect_targets, run_batch_setup, EnvRoots, MCP_SERVER_NAME};
 use holy_render::mcp::handle_mcp_request;
 use serde_json::json;
 
@@ -17,7 +15,11 @@ fn agent_setup_install_and_clean_uninstall_preserves_existing_mcp_servers_and_co
     fs::write(&fake_exe, b"exe").unwrap();
 
     // Seed pre-existing configs with unrelated MCP servers & TOML comments!
-    let ag_cfg = roots.home_dir.join(".gemini").join("antigravity").join("mcp_config.json");
+    let ag_cfg = roots
+        .home_dir
+        .join(".gemini")
+        .join("antigravity")
+        .join("mcp_config.json");
     fs::create_dir_all(ag_cfg.parent().unwrap()).unwrap();
     let ag_original_content = serde_json::to_string_pretty(&json!({
         "mcpServers": {
@@ -58,7 +60,13 @@ fn agent_setup_install_and_clean_uninstall_preserves_existing_mcp_servers_and_co
 
     // 1. Auto-detect should find the 3 seeded IDEs
     let before = inspect_targets(&roots);
-    assert!(before.iter().find(|t| t.id == "antigravity").unwrap().detected);
+    assert!(
+        before
+            .iter()
+            .find(|t| t.id == "antigravity")
+            .unwrap()
+            .detected
+    );
     assert!(before.iter().find(|t| t.id == "vscode").unwrap().detected);
     assert!(before.iter().find(|t| t.id == "codex").unwrap().detected);
     assert!(!before.iter().find(|t| t.id == "cursor").unwrap().detected);
@@ -69,21 +77,26 @@ fn agent_setup_install_and_clean_uninstall_preserves_existing_mcp_servers_and_co
     assert!(outcomes.iter().all(|o| o.ok));
 
     // Verify Antigravity JSON: holy-render added, existing-postgres & unrelatedFlag preserved, backup created
-    let ag_after: serde_json::Value = serde_json::from_str(&fs::read_to_string(&ag_cfg).unwrap()).unwrap();
+    let ag_after: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&ag_cfg).unwrap()).unwrap();
     assert_eq!(ag_after["unrelatedFlag"], true);
     assert!(ag_after["mcpServers"]["existing-postgres"].is_object());
     assert_eq!(
         ag_after["mcpServers"][MCP_SERVER_NAME]["command"],
         fake_exe.to_string_lossy().as_ref()
     );
-    assert_eq!(ag_after["mcpServers"][MCP_SERVER_NAME]["args"], json!(["mcp"]));
+    assert_eq!(
+        ag_after["mcpServers"][MCP_SERVER_NAME]["args"],
+        json!(["mcp"])
+    );
     assert!(
         std::path::PathBuf::from(format!("{}.holy-render.bak", ag_cfg.display())).is_file(),
         "backup file must be created before editing existing config"
     );
 
     // Verify VS Code uses top-level `"servers"` with `"type": "stdio"`
-    let vs_after: serde_json::Value = serde_json::from_str(&fs::read_to_string(&vscode_cfg).unwrap()).unwrap();
+    let vs_after: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&vscode_cfg).unwrap()).unwrap();
     assert!(vs_after["servers"]["existing-github"].is_object());
     assert_eq!(vs_after["servers"][MCP_SERVER_NAME]["type"], "stdio");
     assert_eq!(
@@ -133,12 +146,14 @@ fn agent_setup_install_and_clean_uninstall_preserves_existing_mcp_servers_and_co
     assert!(uninstall_bak.is_file());
 
     // Verify existing unrelated servers and comments survived uninstall completely intact!
-    let ag_final: serde_json::Value = serde_json::from_str(&fs::read_to_string(&ag_cfg).unwrap()).unwrap();
+    let ag_final: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&ag_cfg).unwrap()).unwrap();
     assert!(ag_final["mcpServers"]["existing-postgres"].is_object());
     assert!(ag_final["mcpServers"].get(MCP_SERVER_NAME).is_none());
     assert_eq!(ag_final["unrelatedFlag"], true);
 
-    let vs_final: serde_json::Value = serde_json::from_str(&fs::read_to_string(&vscode_cfg).unwrap()).unwrap();
+    let vs_final: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&vscode_cfg).unwrap()).unwrap();
     assert!(vs_final["servers"]["existing-github"].is_object());
     assert!(vs_final["servers"].get(MCP_SERVER_NAME).is_none());
 
@@ -201,10 +216,7 @@ async fn mcp_jsonrpc_protocol_initialize_list_and_call() {
     .await
     .unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
-    let names: Vec<&str> = tools
-        .iter()
-        .filter_map(|t| t["name"].as_str())
-        .collect();
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     for expected in [
         "holy_status",
         "holy_connect",
@@ -275,12 +287,20 @@ fn agent_setup_parses_vscode_jsonc_with_comments_urls_and_trailing_commas() {
     fs::write(&cfg, jsonc).unwrap();
 
     install_mcp_json(&cfg, "servers", true, &exe).expect("JSONC install must succeed");
-    let parsed: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
-    assert_eq!(parsed["servers"]["docs"]["url"], "https://example.com//api/mcp");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(
+        parsed["servers"]["docs"]["url"],
+        "https://example.com//api/mcp"
+    );
     assert_eq!(parsed["servers"]["holy-render"]["type"], "stdio");
 
     assert!(uninstall_mcp_json(&cfg, "servers").unwrap());
-    let after: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+    let after: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
     assert!(after["servers"].get("holy-render").is_none());
-    assert_eq!(after["servers"]["docs"]["url"], "https://example.com//api/mcp");
+    assert_eq!(
+        after["servers"]["docs"]["url"],
+        "https://example.com//api/mcp"
+    );
 }

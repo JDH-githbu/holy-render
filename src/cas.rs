@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use anyhow::{bail, Context, Result};
@@ -19,6 +19,7 @@ pub struct CasStore {
     root: PathBuf,
     max_bytes: u64,
     cached_bytes: Arc<AtomicU64>,
+    commits: Arc<Mutex<()>>,
 }
 
 impl CasStore {
@@ -30,6 +31,7 @@ impl CasStore {
             root,
             max_bytes,
             cached_bytes: Arc::new(AtomicU64::new(initial)),
+            commits: Arc::default(),
         })
     }
 
@@ -43,6 +45,7 @@ impl CasStore {
 
     pub fn blob_path(&self, hash: &str) -> Result<PathBuf> {
         validate_hash(hash)?;
+        let hash = hash.to_ascii_lowercase();
         Ok(self.root.join(&hash[..2]).join(hash))
     }
 
@@ -78,9 +81,10 @@ impl CasStore {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = target.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-        fs::write(&tmp, data)?;
-        finalize_blob_file(&tmp, &target, data.len() as u64, &self.cached_bytes)?;
+        let mut tmp =
+            tempfile::NamedTempFile::new_in(target.parent().context("Missing CAS directory")?)?;
+        tmp.write_all(data)?;
+        self.commit_blob(tmp.into_temp_path(), &target, data.len() as u64)?;
         Ok(actual)
     }
 
@@ -95,10 +99,42 @@ impl CasStore {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = target.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-        fs::copy(src, &tmp)?;
-        finalize_blob_file(&tmp, &target, size, &self.cached_bytes)?;
+        let mut tmp =
+            tempfile::NamedTempFile::new_in(target.parent().context("Missing CAS directory")?)?;
+        io::copy(&mut File::open(src)?, &mut tmp)?;
+        if hash_file(tmp.path())? != (hash.clone(), size) {
+            bail!("Input changed while caching {}", src.display());
+        }
+        self.commit_blob(tmp.into_temp_path(), &target, size)?;
         Ok((hash, size))
+    }
+
+    fn commit_blob(&self, tmp: tempfile::TempPath, target: &Path, size: u64) -> Result<()> {
+        let _guard = self
+            .commits
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CAS lock poisoned"))?;
+        if target.is_file() {
+            touch_mtime(target);
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        mark_read_only(&tmp)?;
+        if let Err(e) = tmp.persist_noclobber(target) {
+            clear_readonly(&e.path);
+            if target.is_file() {
+                return Ok(());
+            }
+            return Err(e.error.into());
+        }
+        // tempfile resets Windows attributes to NORMAL during persist_noclobber.
+        #[cfg(windows)]
+        if let Err(e) = mark_read_only(target) {
+            let _ = fs::remove_file(target);
+            return Err(e);
+        }
+        self.cached_bytes.fetch_add(size, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Materialize a project manifest into `dest_dir`.
@@ -127,12 +163,19 @@ impl CasStore {
                 );
             }
             touch_mtime(&src);
-            if dst.exists() {
-                clear_readonly(&dst);
-                let _ = fs::remove_file(&dst);
+            if dst.try_exists()? {
+                // Refuse conflicting manifest entries without modifying the source hardlink.
+                bail!("Duplicate workspace file {}", dst.display());
             }
-            if allow_hardlink && fs::hard_link(&src, &dst).is_ok() {
-                continue;
+            if allow_hardlink {
+                let _guard = self
+                    .commits
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("CAS lock poisoned"))?;
+                mark_read_only(&src)?;
+                if fs::hard_link(&src, &dst).is_ok() {
+                    continue;
+                }
             }
             fs::copy(&src, &dst).with_context(|| {
                 format!(
@@ -155,6 +198,10 @@ impl CasStore {
     /// Evict least-recently-used committed blobs (ignoring `.part-*` / `.tmp-*` active uploads!)
     /// until total CAS size <= `max_bytes`.
     pub fn enforce_lru_limit(&self) -> Result<u64> {
+        let _guard = self
+            .commits
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CAS lock poisoned"))?;
         let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
         let mut total = 0u64;
         for entry in WalkDir::new(&self.root).into_iter().flatten() {
@@ -219,40 +266,12 @@ fn scan_blob_bytes(root: &Path) -> u64 {
     total
 }
 
-fn finalize_blob_file(
-    tmp: &Path,
-    target: &Path,
-    size: u64,
-    cached_bytes: &AtomicU64,
-) -> Result<()> {
-    // Mark blob read-only so hardlinked workspaces cannot silently poison cached content
-    if let Ok(meta) = fs::metadata(tmp) {
-        let mut perms = meta.permissions();
+fn mark_read_only(path: &Path) -> Result<()> {
+    let mut perms = fs::metadata(path)?.permissions();
+    if !perms.readonly() {
         perms.set_readonly(true);
-        let _ = fs::set_permissions(tmp, perms);
+        fs::set_permissions(path, perms)?;
     }
-    if target.is_file() {
-        clear_readonly(tmp);
-        let _ = fs::remove_file(tmp);
-        touch_mtime(target);
-        return Ok(());
-    }
-    if fs::rename(tmp, target).is_err() {
-        if target.is_file() {
-            clear_readonly(tmp);
-            let _ = fs::remove_file(tmp);
-            return Ok(());
-        }
-        fs::copy(tmp, target)?;
-        if let Ok(meta) = fs::metadata(target) {
-            let mut perms = meta.permissions();
-            perms.set_readonly(true);
-            let _ = fs::set_permissions(target, perms);
-        }
-        clear_readonly(tmp);
-        let _ = fs::remove_file(tmp);
-    }
-    cached_bytes.fetch_add(size, Ordering::Relaxed);
     Ok(())
 }
 
@@ -260,29 +279,36 @@ fn clear_readonly(path: &Path) {
     if let Ok(meta) = fs::metadata(path) {
         let mut perms = meta.permissions();
         if perms.readonly() {
-            perms.set_readonly(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                perms.set_mode(perms.mode() | 0o200);
+            }
+            #[cfg(windows)]
+            {
+                // Windows uses a file attribute, not Unix mode bits.
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+            }
             let _ = fs::set_permissions(path, perms);
         }
     }
 }
 
 fn touch_mtime(path: &Path) {
-    // On Windows updating modified timestamp requires write handle (temporarily clear readonly if needed)
-    let was_ro = fs::metadata(path)
-        .map(|m| m.permissions().readonly())
-        .unwrap_or(false);
-    if was_ro {
-        clear_readonly(path);
-    }
-    if let Ok(f) = OpenOptions::new().write(true).open(path) {
-        let _ = f.set_modified(SystemTime::now());
-    }
-    if was_ro {
-        if let Ok(meta) = fs::metadata(path) {
-            let mut perms = meta.permissions();
-            perms.set_readonly(true);
-            let _ = fs::set_permissions(path, perms);
-        }
+    // Never make the contents of a hardlinked blob writable to refresh the LRU timestamp.
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        File::options()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .open(path)
+    };
+    #[cfg(not(windows))]
+    let file = File::open(path);
+    if let Ok(file) = file {
+        let _ = file.set_modified(SystemTime::now());
     }
 }
 
@@ -323,14 +349,14 @@ pub struct StreamingBlobReceiver {
     store: CasStore,
     expected_hash: String,
     expected_raw_size: u64,
-    tmp_path: PathBuf,
     decoder: Option<zstd::stream::write::Decoder<'static, LimitedHashWriter>>,
+    tmp_path: tempfile::TempPath,
 }
 
 impl StreamingBlobReceiver {
     pub fn start(store: CasStore, expected_hash: String, expected_raw_size: u64) -> Result<Self> {
         validate_hash(&expected_hash)?;
-        let cap = store.max_bytes().max(64 * 1024 * 1024);
+        let cap = store.max_bytes();
         if expected_raw_size > cap {
             bail!(
                 "Blob {} raw_size ({expected_raw_size} B) exceeds CAS quota ({cap} B)",
@@ -341,15 +367,18 @@ impl StreamingBlobReceiver {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp_path = target.with_extension(format!("part-{}", uuid::Uuid::new_v4()));
-        let file = File::create(&tmp_path)?;
+        let (file, tmp_path) = tempfile::Builder::new()
+            .prefix("blob.part-")
+            .tempfile_in(target.parent().context("Missing CAS directory")?)?
+            .into_parts();
         let sink = LimitedHashWriter {
             file,
             hasher: blake3::Hasher::new(),
             written: 0,
             max_bytes: expected_raw_size,
         };
-        let decoder = zstd::stream::write::Decoder::new(sink)?;
+        let mut decoder = zstd::stream::write::Decoder::new(sink)?;
+        decoder.window_log_max(27)?;
         Ok(Self {
             store,
             expected_hash,
@@ -381,14 +410,12 @@ impl StreamingBlobReceiver {
         drop(sink);
 
         if written != self.expected_raw_size {
-            let _ = fs::remove_file(&self.tmp_path);
             bail!(
                 "Streamed blob size mismatch: declared {}, got {written}",
                 self.expected_raw_size
             );
         }
         if !actual_hash.eq_ignore_ascii_case(&self.expected_hash) {
-            let _ = fs::remove_file(&self.tmp_path);
             bail!(
                 "Streamed blob hash mismatch: expected {}, got {actual_hash}",
                 self.expected_hash
@@ -396,19 +423,11 @@ impl StreamingBlobReceiver {
         }
 
         let target = self.store.blob_path(&self.expected_hash)?;
-        finalize_blob_file(&self.tmp_path, &target, written, &self.store.cached_bytes)?;
-        let _ = self.store.enforce_lru_limit();
-        Ok(written)
-    }
-}
-
-impl Drop for StreamingBlobReceiver {
-    fn drop(&mut self) {
-        if self.decoder.is_some() {
-            // Aborted / failed before finish(): clean up partial file immediately
-            drop(self.decoder.take());
-            let _ = fs::remove_file(&self.tmp_path);
+        self.store.commit_blob(self.tmp_path, &target, written)?;
+        if self.store.total_bytes() > self.store.max_bytes() {
+            self.store.enforce_lru_limit()?;
         }
+        Ok(written)
     }
 }
 
@@ -416,10 +435,10 @@ impl Drop for StreamingBlobReceiver {
 /// with strict path sanitization, size bomb caps, and single-pass BLAKE3 verification.
 pub struct StreamingArtifactReceiver {
     dest_path: PathBuf,
-    tmp_path: PathBuf,
     expected_hash: String,
     expected_raw_size: u64,
     decoder: Option<zstd::stream::write::Decoder<'static, LimitedHashWriter>>,
+    tmp_path: tempfile::TempPath,
 }
 
 impl StreamingArtifactReceiver {
@@ -431,22 +450,23 @@ impl StreamingArtifactReceiver {
     ) -> Result<Self> {
         validate_hash(&expected_hash)?;
         if expected_raw_size > MAX_SINGLE_ARTIFACT_BYTES {
-            bail!(
-                "Artifact {filename} raw_size ({expected_raw_size} B) exceeds maximum limit"
-            );
+            bail!("Artifact {filename} raw_size ({expected_raw_size} B) exceeds maximum limit");
         }
         let safe_name = sanitize_filename(filename)?;
         fs::create_dir_all(dest_dir)?;
         let dest_path = dest_dir.join(&safe_name);
-        let tmp_path = dest_dir.join(format!(".part-{}-{safe_name}", uuid::Uuid::new_v4()));
-        let file = File::create(&tmp_path)?;
+        let (file, tmp_path) = tempfile::Builder::new()
+            .prefix(".part-")
+            .tempfile_in(dest_dir)?
+            .into_parts();
         let sink = LimitedHashWriter {
             file,
             hasher: blake3::Hasher::new(),
             written: 0,
             max_bytes: expected_raw_size,
         };
-        let decoder = zstd::stream::write::Decoder::new(sink)?;
+        let mut decoder = zstd::stream::write::Decoder::new(sink)?;
+        decoder.window_log_max(27)?;
         Ok(Self {
             dest_path,
             tmp_path,
@@ -478,7 +498,6 @@ impl StreamingArtifactReceiver {
         drop(sink);
 
         if written != self.expected_raw_size {
-            let _ = fs::remove_file(&self.tmp_path);
             bail!(
                 "Artifact size mismatch for {}: expected {}, got {written}",
                 self.dest_path.display(),
@@ -486,7 +505,6 @@ impl StreamingArtifactReceiver {
             );
         }
         if !actual_hash.eq_ignore_ascii_case(&self.expected_hash) {
-            let _ = fs::remove_file(&self.tmp_path);
             bail!(
                 "Artifact BLAKE3 integrity mismatch for {}: expected {}, got {actual_hash}",
                 self.dest_path.display(),
@@ -494,23 +512,8 @@ impl StreamingArtifactReceiver {
             );
         }
 
-        if self.dest_path.exists() {
-            let _ = fs::remove_file(&self.dest_path);
-        }
-        if fs::rename(&self.tmp_path, &self.dest_path).is_err() {
-            fs::copy(&self.tmp_path, &self.dest_path)?;
-            let _ = fs::remove_file(&self.tmp_path);
-        }
-        Ok(self.dest_path.clone())
-    }
-}
-
-impl Drop for StreamingArtifactReceiver {
-    fn drop(&mut self) {
-        if self.decoder.is_some() {
-            drop(self.decoder.take());
-            let _ = fs::remove_file(&self.tmp_path);
-        }
+        self.tmp_path.persist(&self.dest_path)?;
+        Ok(self.dest_path)
     }
 }
 
@@ -537,7 +540,8 @@ pub fn compress_bytes_zstd(raw: &[u8]) -> Result<Vec<u8>> {
 
 /// Bounded zstd decompression immune to decompression bombs.
 pub fn decompress_bytes_zstd_limited(compressed: &[u8], max_raw_bytes: u64) -> Result<Vec<u8>> {
-    let decoder = zstd::stream::read::Decoder::new(compressed)?;
+    let mut decoder = zstd::stream::read::Decoder::new(compressed)?;
+    decoder.window_log_max(27)?;
     let mut limited = decoder.take(max_raw_bytes.saturating_add(1));
     let mut out = Vec::new();
     limited.read_to_end(&mut out)?;
@@ -547,69 +551,49 @@ pub fn decompress_bytes_zstd_limited(compressed: &[u8], max_raw_bytes: u64) -> R
     Ok(out)
 }
 
-fn should_skip_manifest_rel(rel: &str) -> bool {
-    rel.starts_with(".git/")
-        || rel.starts_with("target/")
-        || rel.starts_with("node_modules/")
-        || rel.starts_with(".hyperframes/artifacts/")
-        || rel.starts_with(".hyperframes/cache/")
-        || rel.starts_with("renders/")
-        || rel.contains("/node_modules/")
-        || rel.contains("/.git/")
+/// Exclude generated data and local pairing credentials at every depth.
+pub(crate) fn skip_project_entry(name: &str, parent: Option<&Path>) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        ".git" | "target" | "node_modules" | "renders" | "holy-renders" | "host.json"
+    ) || name.starts_with(".holy-stage-")
+        || name.ends_with(".cluster.json")
+        || name.ends_with(".holy-render.bak")
+        || name.ends_with(".holy-render.uninstall.bak")
+        || (name.starts_with("holy-render-agent-kit") && name.ends_with(".zip"))
+        || (matches!(name.as_str(), "artifacts" | "cache")
+            && parent
+                .and_then(Path::file_name)
+                .is_some_and(|p| p == ".hyperframes"))
 }
+
 pub fn build_manifest_for_input(
     input_path: &Path,
     sync_dir: Option<&Path>,
 ) -> Result<(Vec<ManifestEntry>, HashMap<String, PathBuf>, String)> {
+    build_project_manifest(input_path, sync_dir, None)
+}
+
+pub(crate) fn build_project_manifest(
+    input_path: &Path,
+    sync_dir: Option<&Path>,
+    output_dir: Option<&Path>,
+) -> Result<(Vec<ManifestEntry>, HashMap<String, PathBuf>, String)> {
     let mut manifest = Vec::new();
     let mut hash_map = HashMap::new();
+    let input = fs::canonicalize(input_path)
+        .with_context(|| format!("Cannot open input {}", input_path.display()))?;
 
-    if let Some(dir) = sync_dir {
-        let dir_canon = fs::canonicalize(dir)?;
-        let input_canon = fs::canonicalize(input_path)?;
-        let rel_entry = input_canon
-            .strip_prefix(&dir_canon)
-            .with_context(|| {
-                format!(
-                    "Input file {} must be inside --sync-dir {}",
-                    input_path.display(),
-                    dir.display()
-                )
-            })?
-            .to_string_lossy()
-            .replace('\\', "/");
-
-        for entry in WalkDir::new(&dir_canon).into_iter().flatten() {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let p = entry.path();
-            let rel = p
-                .strip_prefix(&dir_canon)?
-                .to_string_lossy()
-                .replace('\\', "/");
-            if should_skip_manifest_rel(&rel) {
-                continue;
-            }
-            let (hash, size) = hash_file(p)?;
-            hash_map.entry(hash.clone()).or_insert_with(|| p.to_path_buf());
-            manifest.push(ManifestEntry {
-                rel_path: rel,
-                blake3: hash,
-                size,
-            });
-        }
-        return Ok((manifest, hash_map, rel_entry));
-    }
-
-    if input_path.is_file() {
-        let filename = input_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .context("Input file has no valid filename")?
-            .to_string();
-        let (hash, size) = hash_file(input_path)?;
-        hash_map.insert(hash.clone(), input_path.to_path_buf());
+    if sync_dir.is_none() && input.is_file() {
+        let filename = sanitize_filename(
+            input_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .context("Input file has no valid filename")?,
+        )?;
+        let (hash, size) = hash_file(&input)?;
+        hash_map.insert(hash.clone(), input);
         manifest.push(ManifestEntry {
             rel_path: filename.clone(),
             blake3: hash,
@@ -618,32 +602,61 @@ pub fn build_manifest_for_input(
         return Ok((manifest, hash_map, filename));
     }
 
-    if input_path.is_dir() {
-        let dir_canon = fs::canonicalize(input_path)?;
-        for entry in WalkDir::new(&dir_canon).into_iter().flatten() {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let p = entry.path();
-            let rel = p
-                .strip_prefix(&dir_canon)?
-                .to_string_lossy()
-                .replace('\\', "/");
-            if should_skip_manifest_rel(&rel) {
-                continue;
-            }
-            let (hash, size) = hash_file(p)?;
-            hash_map.entry(hash.clone()).or_insert_with(|| p.to_path_buf());
-            manifest.push(ManifestEntry {
-                rel_path: rel,
-                blake3: hash,
-                size,
-            });
-        }
-        return Ok((manifest, hash_map, ".".to_string()));
+    let root = fs::canonicalize(sync_dir.unwrap_or(input_path))?;
+    if !root.is_dir() {
+        bail!("Project root must be a directory: {}", root.display());
     }
-
-    bail!("Input path does not exist: {}", input_path.display());
+    let relative = input.strip_prefix(&root).with_context(|| {
+        format!(
+            "Input {} must be inside --sync-dir {}",
+            input.display(),
+            root.display()
+        )
+    })?;
+    let entry_rel = if relative.as_os_str().is_empty() {
+        ".".to_owned()
+    } else {
+        relative
+            .to_str()
+            .context("Input path is not UTF-8")?
+            .replace('\\', "/")
+    };
+    let excluded = output_dir
+        .and_then(|p| fs::canonicalize(p).ok())
+        .filter(|p| p.starts_with(&root) && !input.starts_with(p));
+    let entries = WalkDir::new(&root).into_iter().filter_entry(|e| {
+        e.depth() == 0
+            || (excluded.as_deref() != Some(e.path())
+                && !skip_project_entry(&e.file_name().to_string_lossy(), e.path().parent()))
+    });
+    let mut found = false;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        found |= path == input;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(&root)?
+            .to_str()
+            .context("Project path is not UTF-8")?
+            .replace('\\', "/");
+        sanitize_relative_path(&rel)?;
+        let (hash, size) = hash_file(path)?;
+        hash_map
+            .entry(hash.clone())
+            .or_insert_with(|| path.to_path_buf());
+        manifest.push(ManifestEntry {
+            rel_path: rel,
+            blake3: hash,
+            size,
+        });
+    }
+    if !found {
+        bail!("Input {entry_rel} is excluded from project synchronization");
+    }
+    Ok((manifest, hash_map, entry_rel))
 }
 
 pub fn is_valid_hash_str(hash: &str) -> bool {
@@ -670,6 +683,27 @@ pub fn sanitize_id(id: &str) -> Result<&str> {
     Ok(id)
 }
 
+fn is_reserved_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "AUX" | "NUL" | "CON" | "PRN" | "CONIN$" | "CONOUT$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+}
+
 /// Strictly validate a single output filename (no path separators, traversal, drive letters, or NUL).
 pub fn sanitize_filename(name: &str) -> Result<String> {
     if name.is_empty()
@@ -677,7 +711,9 @@ pub fn sanitize_filename(name: &str) -> Result<String> {
         || name.contains('/')
         || name.contains('\\')
         || name.contains(':')
-        || name.contains('\0')
+        || name.chars().any(char::is_control)
+        || name.ends_with(['.', ' '])
+        || is_reserved_device_name(name)
         || name == "."
         || name == ".."
     {
@@ -705,7 +741,9 @@ pub fn sanitize_relative_path(rel: &str) -> Result<PathBuf> {
     let mut clean = PathBuf::new();
     for comp in path.components() {
         match comp {
-            Component::Normal(seg) => clean.push(seg),
+            Component::Normal(seg) => clean.push(sanitize_filename(
+                seg.to_str().context("Invalid path component")?,
+            )?),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 bail!("Unsafe relative path rejected: {rel}");

@@ -40,7 +40,7 @@ pub enum Commands {
     Status(ConnectArgs),
 
     /// Collaboratively render a project across all connected LAN PCs + local machine
-    Render(RenderArgs),
+    Render(Box<RenderArgs>),
 
     /// Inspect or auto-install portable Blender / FFmpeg engines
     Engines(EnginesArgs),
@@ -72,7 +72,7 @@ pub struct HostArgs {
     #[arg(long)]
     pub dashboard_port: Option<u16>,
 
-    /// Bind Web Dashboard to 0.0.0.0 (LAN) instead of 127.0.0.1 (localhost-only by default for security)
+    /// Allow read-only LAN access to dashboard telemetry and previews. Administration stays local.
     #[arg(long)]
     pub dashboard_lan: bool,
 
@@ -127,7 +127,12 @@ pub struct RenderArgs {
     pub path: PathBuf,
 
     /// Output directory (or output video file for ffmpeg)
-    #[arg(long = "out", short = 'o', alias = "output", default_value = "./holy-renders")]
+    #[arg(
+        long = "out",
+        short = 'o',
+        alias = "output",
+        default_value = "./holy-renders"
+    )]
     pub out: PathBuf,
 
     /// Optional project root directory to delta-sync alongside --path (for external textures/linked libraries)
@@ -139,7 +144,7 @@ pub struct RenderArgs {
     pub engine: String,
 
     /// Frame range (e.g. '1-120', '1', '1-100:2', '1,5,10-15')
-    #[arg(long, short = 'f', alias = "frame")]
+    #[arg(long, short = 'f', alias = "frame", allow_hyphen_values = true)]
     pub frames: Option<String>,
 
     /// Splitting strategy for Blender: auto, frames, tiles, samples
@@ -411,12 +416,14 @@ pub fn normalize_cli_args(raw: Vec<String>) -> Vec<String> {
             }
             other => {
                 rest.push(tok.clone());
-                if other.starts_with('-') && !other.contains('=') && flag_takes_value(other) {
-                    if i + 1 < raw.len() {
-                        rest.push(raw[i + 1].clone());
-                        i += 2;
-                        continue;
-                    }
+                if other.starts_with('-')
+                    && !other.contains('=')
+                    && flag_takes_value(other)
+                    && i + 1 < raw.len()
+                {
+                    rest.push(raw[i + 1].clone());
+                    i += 2;
+                    continue;
                 }
                 i += 1;
             }

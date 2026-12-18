@@ -178,7 +178,7 @@ where
 
     // Order workers strongest first so fast GPU hosts pick up tasks immediately
     let mut sorted_workers = workers;
-    sorted_workers.sort_by(|a, b| b.compute_score.cmp(&a.compute_score));
+    sorted_workers.sort_by_key(|worker| std::cmp::Reverse(worker.compute_score));
     let worker_order: Vec<String> = sorted_workers.iter().map(|w| w.id.clone()).collect();
 
     let mut worker_states: HashMap<String, WorkerState> = sorted_workers
@@ -198,6 +198,10 @@ where
         })
         .collect();
 
+    if worker_states.len() != worker_order.len() {
+        bail!("Each worker must have a unique ID");
+    }
+
     let mut pending: VecDeque<usize> = (0..total_tasks).collect();
     let mut in_flight: HashMap<(usize, u64), RunningAttempt> = HashMap::new();
     let mut cancelled_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
@@ -209,7 +213,8 @@ where
     let mut total_retries = 0usize;
 
     let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<WorkerMsg<O>>();
-    let mut rescue_interval = tokio::time::interval(Duration::from_millis(config.rescue_tick_ms.max(10)));
+    let mut rescue_interval =
+        tokio::time::interval(Duration::from_millis(config.rescue_tick_ms.max(10)));
     rescue_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
@@ -300,7 +305,7 @@ where
                 // Find slowest straggler task with only 1 active attempt
                 let mut best_candidate: Option<(usize, String, f64)> = None;
                 let mut counts_per_task: HashMap<usize, usize> = HashMap::new();
-                for ((t_idx, _), _) in &in_flight {
+                for (t_idx, _) in in_flight.keys() {
                     *counts_per_task.entry(*t_idx).or_insert(0) += 1;
                 }
 
@@ -322,7 +327,8 @@ where
                     let slow_est_total = slow_w.estimate_task_ms(baseline_fast_ms, max_score);
                     let remaining_est = (slow_est_total - elapsed_ms).max(slow_est_total * 0.25);
 
-                    let clearly_slower = remaining_est > idle_est_ms * config.rescue_threshold_ratio
+                    let clearly_slower = remaining_est
+                        > idle_est_ms * config.rescue_threshold_ratio
                         || (elapsed_ms > idle_est_ms * 1.5
                             && slow_w.desc.compute_score < idle_w.desc.compute_score);
 
@@ -415,7 +421,10 @@ where
         // Verify at least one worker is alive or in-flight
         let alive_workers = worker_states.values().filter(|w| !w.dead).count();
         if alive_workers == 0 && in_flight.is_empty() {
-            bail!("All workers failed before completing render job ({}/{total_tasks} completed)", completed.len());
+            bail!(
+                "All workers failed before completing render job ({}/{total_tasks} completed)",
+                completed.len()
+            );
         }
 
         tokio::select! {
@@ -451,8 +460,8 @@ where
                             (worker_id.clone(), "unknown".to_string())
                         };
 
-                        if !completed.contains_key(&task_index) {
-                            completed.insert(task_index, outcome);
+                        if let std::collections::hash_map::Entry::Vacant(e) = completed.entry(task_index) {
+                            e.insert(outcome);
                             if let Some(w) = worker_states.get_mut(&worker_id) {
                                 w.completed_count += 1;
                             }

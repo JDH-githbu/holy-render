@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::Local;
+use jiff::Zoned;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -199,7 +200,7 @@ impl DashboardHub {
 
     pub async fn push_log(&self, message: impl Into<String>) {
         let entry = LogEntry {
-            ts: Local::now().format("%H:%M:%S").to_string(),
+            ts: Zoned::now().strftime("%H:%M:%S").to_string(),
             message: message.into(),
         };
         {
@@ -296,8 +297,7 @@ impl DashboardHub {
             let mut all_jobs: Vec<DashboardActiveJob> = jobs.values().cloned().collect();
             all_jobs.sort_by(|a, b| a.job_id.cmp(&b.job_id));
             let count = all_jobs.len();
-            drop(jobs);
-
+            // Serialize publication with updates to the map, including job removal.
             let mut snap = self.snapshot.write().await;
             // Sticky deterministic selection: keep focusing the currently displayed job while it is
             // still running so concurrent clients never cause the dashboard view to flicker!
@@ -327,12 +327,13 @@ impl DashboardHub {
     pub async fn clear_active_job(&self, job_id: &str) {
         {
             let mut jobs = self.active_jobs.write().await;
-            jobs.remove(job_id);
+            if jobs.remove(job_id).is_none() {
+                return;
+            }
             let mut all_jobs: Vec<DashboardActiveJob> = jobs.values().cloned().collect();
             all_jobs.sort_by(|a, b| a.job_id.cmp(&b.job_id));
             let count = all_jobs.len();
-            drop(jobs);
-
+            // Serialize publication with updates to the map, including job removal.
             let mut snap = self.snapshot.write().await;
             let current_id = snap.active_job.as_ref().map(|j| j.job_id.clone());
             snap.active_job = current_id
@@ -374,6 +375,7 @@ pub async fn start_dashboard_server(
         .route("/api/export-kit", get(export_kit_handler))
         .route("/api/preview", get(preview_handler))
         .route("/ws", get(ws_handler))
+        .layer(middleware::from_fn(dashboard_access))
         .with_state(hub);
 
     let bind_host = if bind_lan { "0.0.0.0" } else { "127.0.0.1" };
@@ -385,23 +387,88 @@ pub async fn start_dashboard_server(
     let local_addr = listener.local_addr()?;
 
     let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                while shutdown.changed().await.is_ok() {
-                    if *shutdown.borrow() {
-                        break;
-                    }
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            while shutdown.changed().await.is_ok() {
+                if *shutdown.borrow() {
+                    break;
                 }
-            })
-            .await;
+            }
+        })
+        .await;
     });
 
     Ok((local_addr, handle))
 }
 
-async fn index_handler(State(hub): State<Arc<DashboardHub>>) -> Html<String> {
-    let injected = DASHBOARD_HTML.replace("__HOLY_DASHBOARD_TOKEN__", hub.token());
-    Html(injected)
+#[derive(Clone, Copy)]
+struct LocalDashboard(bool);
+
+fn is_local_dashboard(peer: SocketAddr, host: &str) -> bool {
+    peer.ip().is_loopback()
+        && host
+            .parse::<axum::http::uri::Authority>()
+            .is_ok_and(|authority| {
+                let name = authority.host();
+                name.eq_ignore_ascii_case("localhost") || matches!(name, "127.0.0.1" | "[::1]")
+            })
+}
+
+async fn dashboard_access(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let headers = req.headers();
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let local = is_local_dashboard(peer, host);
+    // Browser WebSocket handshakes do not enforce the same-origin policy.
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        if !origin
+            .as_bytes()
+            .eq_ignore_ascii_case(format!("http://{host}").as_bytes())
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    if !local && matches!(req.uri().path(), "/api/export-kit" | "/api/engines/install") {
+        return (
+            StatusCode::FORBIDDEN,
+            "Administration requires the local dashboard",
+        )
+            .into_response();
+    }
+    req.extensions_mut().insert(LocalDashboard(local));
+    let mut res = next.run(req).await;
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    res.headers_mut().insert(
+        header::X_FRAME_OPTIONS,
+        header::HeaderValue::from_static("DENY"),
+    );
+    res.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    res
+}
+
+async fn index_handler(
+    State(hub): State<Arc<DashboardHub>>,
+    axum::Extension(LocalDashboard(local)): axum::Extension<LocalDashboard>,
+) -> Html<String> {
+    Html(DASHBOARD_HTML.replace(
+        "__HOLY_DASHBOARD_TOKEN__",
+        if local { hub.token() } else { "" },
+    ))
 }
 
 async fn status_handler(State(hub): State<Arc<DashboardHub>>) -> Json<DashboardSnapshot> {
@@ -567,6 +634,7 @@ async fn ws_handler(
 }
 
 async fn handle_ws(mut socket: WebSocket, hub: Arc<DashboardHub>) {
+    let mut rx = hub.tx.subscribe();
     let initial = hub.snapshot.read().await.clone();
     if let Ok(json) = serde_json::to_string(&initial) {
         if socket.send(Message::Text(json.into())).await.is_err() {
@@ -574,7 +642,6 @@ async fn handle_ws(mut socket: WebSocket, hub: Arc<DashboardHub>) {
         }
     }
 
-    let mut rx = hub.tx.subscribe();
     loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -590,7 +657,7 @@ async fn handle_ws(mut socket: WebSocket, hub: Arc<DashboardHub>) {
             }
             incoming = socket.recv() => {
                 match incoming {
-                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                     _ => {}
                 }
             }

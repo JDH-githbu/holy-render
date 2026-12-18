@@ -12,13 +12,11 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use uuid::Uuid;
 
 use crate::cas::{
-    build_manifest_for_input, hash_file, sanitize_filename, StreamingArtifactReceiver,
-    BLOB_STREAM_CHUNK_SIZE,
+    build_project_manifest, hash_file, sanitize_filename, sanitize_relative_path,
+    skip_project_entry, StreamingArtifactReceiver, BLOB_STREAM_CHUNK_SIZE,
 };
 use crate::config::ClusterConfig;
-use crate::discovery::{
-    discover_and_connect_clusters, AuthenticatedHostConn, DiscoveredHost,
-};
+use crate::discovery::{discover_and_connect_clusters, AuthenticatedHostConn, DiscoveredHost};
 use crate::engines::blender::{
     compute_sample_chunks, compute_tile_grid, finalize_merged_exr, merge_sample_exrs,
     normalize_blender_format, pack_blend_staged, probe_blend, stitch_tiles, BlendProbe,
@@ -34,8 +32,8 @@ use crate::engines::{
 };
 use crate::hardware::NodeHardware;
 use crate::protocol::{
-    EngineInstall, EngineKind, ManifestEntry, SampleChunkSpec, TaskDispatch, TaskPayload,
-    TileSpec, WireMsg,
+    EngineInstall, EngineKind, ManifestEntry, SampleChunkSpec, TaskDispatch, TaskPayload, TileSpec,
+    WireMsg,
 };
 use crate::scheduler::{
     run_collaborative_schedule, SchedulerConfig, SchedulerEvent, TaskExecutor, WorkerDescriptor,
@@ -195,7 +193,7 @@ struct RemoteHostSession {
 
 impl RemoteHostSession {
     fn spawn(conn: AuthenticatedHostConn) -> Arc<Self> {
-        let (tx, mut rx) = mpsc::channel::<WireMsg>(128);
+        let (tx, mut rx) = mpsc::channel::<WireMsg>(8);
         let pending_check: Arc<Mutex<Option<oneshot::Sender<Vec<String>>>>> =
             Arc::new(Mutex::new(None));
         let pending_blob: Arc<Mutex<HashMap<String, oneshot::Sender<Result<()>>>>> =
@@ -210,7 +208,7 @@ impl RemoteHostSession {
             Arc::new(Mutex::new(HashMap::new()));
 
         let mut writer = conn.writer;
-        tokio::spawn(async move {
+        let mut writer_task = tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
                 if writer.send_msg(&msg).await.is_err() {
                     break;
@@ -228,9 +226,24 @@ impl RemoteHostSession {
 
         tokio::spawn(async move {
             loop {
-                let Ok(msg) = reader.recv_msg::<WireMsg>().await else {
+                let msg = tokio::select! {
+                    _ = &mut writer_task => None,
+                    result = reader.recv_msg::<WireMsg>() => match result {
+                        Ok(msg) => Some(msg),
+                        Err(_) => {
+                            // Stop new sends before draining the outstanding requests.
+                            writer_task.abort();
+                            let _ = (&mut writer_task).await;
+                            None
+                        }
+                    },
+                };
+                let Some(msg) = msg else {
+                    pc.lock().await.take();
                     for (_, task) in pt.lock().await.drain() {
-                        let _ = task.tx.send(Err(anyhow::anyhow!("Remote host disconnected")));
+                        let _ = task
+                            .tx
+                            .send(Err(anyhow::anyhow!("Remote host disconnected")));
                     }
                     for (_, sender) in pb.lock().await.drain() {
                         let _ = sender.send(Err(anyhow::anyhow!("Remote host disconnected")));
@@ -325,8 +338,9 @@ impl RemoteHostSession {
                         let fname_c = filename.clone();
                         let started = tokio::task::spawn_blocking(move || {
                             let safe = sanitize_filename(&fname_c)?;
-                            let rec =
-                                StreamingArtifactReceiver::start(&dest_dir, &safe, blake3, raw_size)?;
+                            let rec = StreamingArtifactReceiver::start(
+                                &dest_dir, &safe, blake3, raw_size,
+                            )?;
                             Ok::<_, anyhow::Error>((safe, rec))
                         })
                         .await;
@@ -358,8 +372,7 @@ impl RemoteHostSession {
                         let safe_name = match sanitize_filename(&filename) {
                             Ok(s) => s,
                             Err(e) => {
-                                if let Some(task) =
-                                    pt.lock().await.get_mut(&(task_id, attempt_id))
+                                if let Some(task) = pt.lock().await.get_mut(&(task_id, attempt_id))
                                 {
                                     task.stream_error = Some(e.to_string());
                                 }
@@ -421,7 +434,11 @@ impl RemoteHostSession {
                         ..
                     } => {
                         if let Some(task) = pt.lock().await.remove(&(task_id, attempt_id)) {
-                            if let Some(err) = task.stream_error {
+                            if artifact_filenames.is_empty() || !task.receivers.is_empty() {
+                                let _ = task.tx.send(Err(anyhow::anyhow!(
+                                    "Missing or incomplete task output"
+                                )));
+                            } else if let Some(err) = task.stream_error {
                                 let _ = task.tx.send(Err(anyhow::anyhow!(err)));
                             } else {
                                 let mut paths = Vec::with_capacity(artifact_filenames.len());
@@ -654,7 +671,10 @@ impl RemoteHostSession {
                 stream_error: None,
             },
         );
-        self.tx.send(WireMsg::DispatchTask(dispatch)).await?;
+        if self.tx.send(WireMsg::DispatchTask(dispatch)).await.is_err() {
+            self.pending_tasks.lock().await.remove(&key);
+            bail!("Remote host disconnected");
+        }
 
         tokio::select! {
             _ = &mut cancel_rx => {
@@ -752,6 +772,31 @@ impl TaskExecutor<PlannedTask, Vec<PathBuf>> for CollaborativeExecutor {
     }
 }
 
+async fn local_ffmpeg(auto_provision: bool) -> Result<PathBuf> {
+    let engine = ensure_engine("ffmpeg", None, auto_provision)
+        .await
+        .context("FFmpeg is required locally for video assembly")?;
+    Ok(PathBuf::from(engine.executable))
+}
+
+fn publish_output(src: &Path, dest: &Path, input: &Path) -> Result<()> {
+    if dest.exists() && fs::canonicalize(dest)? == fs::canonicalize(input)? {
+        bail!("Output would overwrite the input {}", input.display());
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    if fs::rename(src, dest).is_err() {
+        // Cross-volume destinations still need an atomic commit on their filesystem.
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        std::io::copy(&mut File::open(src)?, &mut tmp)?;
+        tmp.persist(dest)?;
+    }
+    Ok(())
+}
+
 fn emit_ndjson(enabled: bool, value: serde_json::Value) {
     if enabled {
         println!("{}", value);
@@ -767,6 +812,36 @@ pub async fn run_distributed_render(
     let t_job = Instant::now();
     let job_id = Uuid::new_v4().to_string();
     let engine_kind = detect_engine_kind(&opts.path, opts.engine.as_deref())?;
+    let preset = opts.custom_preset.as_deref().or_else(|| {
+        opts.engine
+            .as_deref()
+            .filter(|kind| preset_command_template(kind).is_some())
+    });
+    if opts.res_x == Some(0)
+        || opts.res_y == Some(0)
+        || opts.fps == Some(0)
+        || opts.samples == Some(0)
+    {
+        bail!("Resolution, FPS and sample counts must be positive");
+    }
+    if engine_kind == EngineKind::Custom
+        && opts.custom_cmd.is_none()
+        && preset.and_then(preset_command_template).is_none()
+    {
+        bail!("Custom engine requires --cmd or a supported --preset");
+    }
+    if engine_kind == EngineKind::Ffmpeg && opts.to_video.is_some() {
+        bail!("For FFmpeg specify the destination with --out");
+    }
+    let requested_frames = opts.frames.as_deref().map(parse_frame_spec).transpose()?;
+    if opts.path.is_file() {
+        let input = fs::canonicalize(&opts.path)?;
+        for dest in std::iter::once(&opts.out_dir).chain(opts.to_video.iter()) {
+            if fs::canonicalize(dest).is_ok_and(|p| p == input) {
+                bail!("Output would overwrite the input {}", opts.path.display());
+            }
+        }
+    }
 
     if !opts.path.exists() {
         bail!("Input path does not exist: {}", opts.path.display());
@@ -796,7 +871,10 @@ pub async fn run_distributed_render(
             }
         }
         Err(e) => {
-            if opts.require_remote {
+            if opts.require_remote
+                || !config_paths.is_empty()
+                || std::env::var("HOLY_RENDER_CONFIG").is_ok_and(|s| !s.trim().is_empty())
+            {
                 return Err(e);
             }
         }
@@ -826,7 +904,7 @@ pub async fn run_distributed_render(
 
     // 2. Prepare project staging directory on the SAME volume as `out_dir` when possible
     // so hardlinks work in O(1) without copying gigabytes across drives to C:\Temp!
-    let stage_parent = if is_video_file_path(&opts.out_dir) {
+    let stage_parent = if engine_kind == EngineKind::Ffmpeg && is_video_file_path(&opts.out_dir) {
         opts.out_dir
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -866,7 +944,7 @@ pub async fn run_distributed_render(
                 required_engine_version = Some(p.file_version.clone());
                 blend_probe = Some(p);
             }
-            if opts.pack_assets {
+            if opts.pack_assets && opts.sync_dir.is_none() {
                 let packed = stage_tmp.path().join(
                     opts.path
                         .file_name()
@@ -894,15 +972,24 @@ pub async fn run_distributed_render(
     let (mut manifest, mut hash_map, entry_rel_path) = {
         let eff_c = effective_input.clone();
         let sdir_c = opts.sync_dir.clone();
-        tokio::task::spawn_blocking(move || build_manifest_for_input(&eff_c, sdir_c.as_deref()))
-            .await??
+        let output = opts.out_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            build_project_manifest(&eff_c, sdir_c.as_deref(), Some(&output))
+        })
+        .await??
     };
 
     // Automatically include any unpacked external files referenced by `.blend` (e.g. VDBs/caches/textures)
     // Run hashing in spawn_blocking so multi-GB .vdb caches never stall the Tokio async runtime.
     if let Some(ref p) = blend_probe {
         if opts.sync_dir.is_none() && !p.external_files.is_empty() {
-            if let Some(blend_dir) = opts.path.parent().map(|d| d.to_path_buf()) {
+            if let Some(blend_dir) = opts.path.parent().map(|d| {
+                if d.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    d.to_path_buf()
+                }
+            }) {
                 let ext_files = p.external_files.clone();
                 let existing_rels: std::collections::HashSet<String> =
                     manifest.iter().map(|m| m.rel_path.clone()).collect();
@@ -921,6 +1008,12 @@ pub async fn run_distributed_render(
                         match ext_canon.strip_prefix(&blend_dir_c) {
                             Ok(rel) => {
                                 let rel_str = rel.to_string_lossy().replace('\\', "/");
+                                if rel
+                                    .iter()
+                                    .any(|part| skip_project_entry(&part.to_string_lossy(), None))
+                                {
+                                    continue;
+                                }
                                 if seen.insert(rel_str.clone()) {
                                     if let Ok((h, sz)) = hash_file(&ext_canon) {
                                         added.push((
@@ -958,8 +1051,8 @@ pub async fn run_distributed_render(
         }
     }
 
-    // Materialize local staging workspace for local worker
-    {
+    // Remote-only workers do not need a second local copy of the project.
+    if opts.local_mode != LocalMode::Off {
         let ws_c = staging_workspace.clone();
         let m_c = manifest.clone();
         let hm_c = hash_map.clone();
@@ -967,7 +1060,7 @@ pub async fn run_distributed_render(
         tokio::task::spawn_blocking(move || -> Result<()> {
             for entry in &m_c {
                 if let Some(src) = hm_c.get(&entry.blake3) {
-                    let dst = ws_c.join(&entry.rel_path);
+                    let dst = ws_c.join(sanitize_relative_path(&entry.rel_path)?);
                     if let Some(p) = dst.parent() {
                         fs::create_dir_all(p)?;
                     }
@@ -1015,7 +1108,9 @@ pub async fn run_distributed_render(
                     );
                 }
                 Err(e) => {
-                    tracing::warn!("CAS asset sync task failed and was excluded from this job: {e}");
+                    tracing::warn!(
+                        "CAS asset sync task failed and was excluded from this job: {e}"
+                    );
                 }
             }
         }
@@ -1025,8 +1120,8 @@ pub async fn run_distributed_render(
         bail!("All remote Holy Render hosts failed during asset sync (--require-remote is set).");
     }
 
-    let cas_saved_bytes = (cas_total_bytes * synced_sessions.len() as u64)
-        .saturating_sub(cas_uploaded_raw_bytes);
+    let cas_saved_bytes =
+        (cas_total_bytes * synced_sessions.len() as u64).saturating_sub(cas_uploaded_raw_bytes);
 
     emit_ndjson(
         opts.ndjson_progress,
@@ -1046,9 +1141,7 @@ pub async fn run_distributed_render(
     let mut ready_remotes: HashMap<String, Arc<RemoteHostSession>> = HashMap::new();
     let mut workers: Vec<WorkerDescriptor> = Vec::new();
 
-    let is_hyperframes_preset = opts
-        .custom_preset
-        .as_deref()
+    let is_hyperframes_preset = preset
         .map(|p| p.eq_ignore_ascii_case("hyperframes"))
         .unwrap_or(false);
 
@@ -1096,13 +1189,14 @@ pub async fn run_distributed_render(
 
     // Remote scene probe once Host Blender is ready (used when weak laptop has no local Blender)
     if engine_kind == EngineKind::Blender && blend_probe.is_none() {
-        if let Some(first_remote) = ready_remotes.values().next() {
+        for first_remote in ready_remotes.values() {
             if let Ok(p) = first_remote
                 .probe_blend(&job_id, &entry_rel_path, manifest.clone())
                 .await
             {
                 required_engine_version = Some(p.file_version.clone());
                 blend_probe = Some(p);
+                break;
             }
         }
     }
@@ -1127,8 +1221,12 @@ pub async fn run_distributed_render(
             && workers.is_empty()
         {
             final_local_engine = Some(
-                ensure_engine(engine_kind.as_str(), required_engine_version.as_deref(), true)
-                    .await?,
+                ensure_engine(
+                    engine_kind.as_str(),
+                    required_engine_version.as_deref(),
+                    true,
+                )
+                .await?,
             );
         }
         if engine_kind == EngineKind::Custom || final_local_engine.is_some() {
@@ -1178,13 +1276,24 @@ pub async fn run_distributed_render(
 
     let (planned_tasks, split_strategy, post_merge) = match engine_kind {
         EngineKind::Blender => {
-            let frames = if let Some(ref fs_spec) = opts.frames {
-                parse_frame_spec(fs_spec)?
+            if blend_probe.is_none() {
+                if let Some(engine) = final_local_engine.as_ref() {
+                    blend_probe =
+                        Some(probe_blend(Path::new(&engine.executable), &opts.path).await?);
+                } else {
+                    bail!("No Blender worker could inspect the scene");
+                }
+            }
+            let frames = if let Some(frames) = requested_frames {
+                frames
             } else if let Some(ref p) = blend_probe {
                 if p.frame_end > p.frame_start {
-                    (p.frame_start..=p.frame_end)
-                        .step_by(p.frame_step.max(1) as usize)
-                        .collect()
+                    parse_frame_spec(&format!(
+                        "{}-{}:{}",
+                        p.frame_start,
+                        p.frame_end,
+                        p.frame_step.max(1)
+                    ))?
                 } else {
                     vec![p.frame_current]
                 }
@@ -1209,7 +1318,10 @@ pub async fn run_distributed_render(
                 .as_ref()
                 .map(|p| p.engine.eq_ignore_ascii_case("CYCLES"))
                 .unwrap_or(true);
-            let denoise = blend_probe.as_ref().map(|p| p.use_denoising).unwrap_or(false);
+            let denoise = blend_probe
+                .as_ref()
+                .map(|p| p.use_denoising)
+                .unwrap_or(false);
             let fmt = normalize_blender_format(
                 &opts
                     .format
@@ -1229,7 +1341,24 @@ pub async fn run_distributed_render(
                 _ => "png",
             };
 
+            if opts.split_mode == SplitMode::Samples && !is_cycles {
+                bail!("Sample splitting requires a Cycles scene");
+            }
+            if fmt == "OPEN_EXR_MULTILAYER"
+                && matches!(opts.split_mode, SplitMode::Tiles | SplitMode::Samples)
+            {
+                bail!("Multilayer EXR requires frame rendering");
+            }
+            if fmt == "OPEN_EXR" && opts.split_mode == SplitMode::Tiles {
+                bail!("PNG tiles cannot preserve linear EXR data. Use --split frames or --split samples with Cycles");
+            }
             let effective_split = match (opts.split_mode, is_single, workers.len() > 1) {
+                (SplitMode::Auto, _, _) if fmt == "OPEN_EXR_MULTILAYER" => SplitMode::Frames,
+                (SplitMode::Auto, _, _)
+                    if fmt == "OPEN_EXR" && (!is_cycles || scene_samples < 64) =>
+                {
+                    SplitMode::Frames
+                }
                 (SplitMode::Frames, _, _) => SplitMode::Frames,
                 (SplitMode::Tiles, true, _) => SplitMode::Tiles,
                 (SplitMode::Samples, true, _) => SplitMode::Samples,
@@ -1246,8 +1375,20 @@ pub async fn run_distributed_render(
             match effective_split {
                 SplitMode::Tiles => {
                     let frame = frames[0];
-                    let cols = if eff_w >= 1920 || workers.len() >= 3 { 4 } else { 2 };
-                    let rows = if eff_w * eff_h >= 1920 * 1080 { 4 } else { 2 };
+                    let cols = if eff_w >= 1920 || workers.len() >= 3 {
+                        4
+                    } else {
+                        2
+                    };
+                    let rows = if u64::from(eff_w) * u64::from(eff_h) >= 1920 * 1080 {
+                        4
+                    } else {
+                        2
+                    };
+                    if eff_w == 0 || eff_h == 0 || u64::from(eff_w) * u64::from(eff_h) > 268_435_456
+                    {
+                        bail!("Invalid or oversized tile canvas {eff_w} x {eff_h}");
+                    }
                     let tiles = compute_tile_grid(eff_w, eff_h, cols, rows);
                     let tasks: Vec<PlannedTask> = tiles
                         .iter()
@@ -1342,11 +1483,14 @@ pub async fn run_distributed_render(
             };
             // Fallback to remote Host ffprobe when client laptop has no local FFmpeg!
             if probe.is_none() {
-                if let Some(remote) = ready_remotes.values().next() {
+                for remote in ready_remotes.values() {
                     probe = remote
                         .probe_video(&job_id, &entry_rel_path, manifest.clone())
                         .await
                         .ok();
+                    if probe.is_some() {
+                        break;
+                    }
                 }
             }
             let duration = probe.as_ref().map(|p| p.duration_secs).unwrap_or(0.0);
@@ -1356,6 +1500,16 @@ pub async fn run_distributed_render(
             } else {
                 1
             };
+            let webm = opts
+                .out_dir
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("webm"));
+            let codec = if webm && opts.ffmpeg_codec == "auto" {
+                "libvpx-vp9"
+            } else {
+                &opts.ffmpeg_codec
+            };
+            let seg_ext = if webm { "webm" } else { "mp4" };
             let segs = plan_video_segments(duration, desired_segs);
             let tasks: Vec<PlannedTask> = segs
                 .iter()
@@ -1367,8 +1521,8 @@ pub async fn run_distributed_render(
                         segment_index: idx,
                         start_secs: start,
                         duration_secs: dur,
-                        output_filename: format!("seg_{:03}.mp4", idx),
-                        video_codec: opts.ffmpeg_codec.clone(),
+                        output_filename: format!("seg_{idx:03}.{seg_ext}"),
+                        video_codec: codec.to_owned(),
                         crf: opts.crf,
                         extra_args: Vec::new(),
                         prefer_gpu: true,
@@ -1400,9 +1554,7 @@ pub async fn run_distributed_render(
                 .custom_cmd
                 .clone()
                 .or_else(|| {
-                    opts.custom_preset
-                        .as_deref()
-                        .and_then(preset_command_template)
+                    preset.and_then(preset_command_template)
                         .map(|s| s.to_string())
                 })
                 .ok_or_else(|| {
@@ -1411,11 +1563,7 @@ pub async fn run_distributed_render(
                     )
                 })?;
 
-            let frames = if let Some(ref fspec) = opts.frames {
-                parse_frame_spec(fspec)?
-            } else {
-                vec![1]
-            };
+            let frames = requested_frames.unwrap_or_else(|| vec![1]);
 
             let ext = opts
                 .format
@@ -1440,7 +1588,11 @@ pub async fn run_distributed_render(
                 })
                 .collect();
 
-            (tasks, "custom-frames".to_string(), PostMergePlan::CopyFrames)
+            (
+                tasks,
+                "custom-frames".to_string(),
+                PostMergePlan::CopyFrames,
+            )
         }
     };
 
@@ -1539,15 +1691,19 @@ pub async fn run_distributed_render(
         }
     });
 
-    let report = run_collaborative_schedule(
+    let schedule = run_collaborative_schedule(
         planned_tasks,
         workers.clone(),
         executor,
         SchedulerConfig::default(),
         Some(ev_tx),
     )
-    .await?;
+    .await;
     let _ = ev_task.await;
+    for sess in &synced_sessions {
+        sess.notify_job_finished(&job_id).await;
+    }
+    let report = schedule?;
 
     // 7. Merge & finalize outputs into destination directory
     let final_out_dir = if matches!(post_merge, PostMergePlan::ConcatFfmpegSegments { .. })
@@ -1567,6 +1723,8 @@ pub async fn run_distributed_render(
 
     match post_merge {
         PostMergePlan::CopyFrames => {
+            let mut names = std::collections::HashSet::new();
+            let mut transfers = Vec::new();
             for (_idx, files) in &report.outcomes {
                 for src in files {
                     let fname = src
@@ -1574,39 +1732,18 @@ pub async fn run_distributed_render(
                         .and_then(|n| n.to_str())
                         .unwrap_or("output.bin");
                     let safe = sanitize_filename(fname)?;
+                    if !names.insert(safe.to_ascii_lowercase()) {
+                        bail!("Multiple tasks produced the same output '{safe}'. Include {{frame}} in the output name");
+                    }
                     let dst = final_out_dir.join(safe);
-                    fs::copy(src, &dst)?;
-                    output_files.push(dst);
+                    transfers.push((src, dst));
                 }
             }
-            sort_frame_paths_numerically(&mut output_files);
-            if let Some(ref vid_path) = opts.to_video {
-                let ff = find_best_engine("ffmpeg", None)
-                    .map(|e| PathBuf::from(e.executable))
-                    .or(if opts.auto_provision {
-                        ensure_engine("ffmpeg", None, true)
-                            .await
-                            .ok()
-                            .map(|e| PathBuf::from(e.executable))
-                    } else {
-                        None
-                    })
-                    .context("--to-video requested but FFmpeg was not found")?;
-                let fps = opts
-                    .fps
-                    .or_else(|| blend_probe.as_ref().map(|p| p.fps))
-                    .unwrap_or(24);
-                assemble_image_sequence(
-                    &ff,
-                    &output_files,
-                    fps,
-                    &opts.ffmpeg_codec,
-                    opts.crf,
-                    vid_path,
-                )
-                .await?;
-                video_output = Some(vid_path.clone());
+            for (src, dst) in transfers {
+                publish_output(src, &dst, &opts.path)?;
+                output_files.push(dst);
             }
+            sort_frame_paths_numerically(&mut output_files);
         }
         PostMergePlan::StitchBlenderTiles {
             full_width,
@@ -1620,13 +1757,15 @@ pub async fn run_distributed_render(
                     tile_pairs.push((tiles[*idx].clone(), path.clone()));
                 }
             }
-            let final_img = final_out_dir.join(&out_name);
+            let final_img = stage_tmp.path().join(&out_name);
             let fi_c = final_img.clone();
             tokio::task::spawn_blocking(move || {
                 stitch_tiles(full_width, full_height, &tile_pairs, &fi_c)
             })
             .await??;
-            output_files.push(final_img);
+            let dest = final_out_dir.join(out_name);
+            publish_output(&final_img, &dest, &opts.path)?;
+            output_files.push(dest);
         }
         PostMergePlan::MergeBlenderSamples {
             chunks,
@@ -1643,7 +1782,7 @@ pub async fn run_distributed_render(
             let merged_exr = stage_tmp.path().join("merged_linear.exr");
             let me_c = merged_exr.clone();
             tokio::task::spawn_blocking(move || merge_sample_exrs(&exr_inputs, &me_c)).await??;
-            let final_img = final_out_dir.join(&out_name);
+            let final_img = stage_tmp.path().join(&out_name);
             let local_bexe = final_local_engine
                 .as_ref()
                 .filter(|e| e.kind == "blender")
@@ -1657,7 +1796,9 @@ pub async fn run_distributed_render(
                 denoise,
             )
             .await?;
-            output_files.push(final_img);
+            let dest = final_out_dir.join(out_name);
+            publish_output(&final_img, &dest, &opts.path)?;
+            output_files.push(dest);
         }
         PostMergePlan::ConcatFfmpegSegments {
             out_video,
@@ -1668,38 +1809,58 @@ pub async fn run_distributed_render(
                 .iter()
                 .filter_map(|(_, files)| files.first().cloned())
                 .collect();
-            if seg_files.len() == 1 && !has_audio {
+            let staging_video = stage_tmp
+                .path()
+                .join("merged")
+                .with_extension(out_video.extension().context("Missing video extension")?);
+            let same_container = seg_files
+                .first()
+                .and_then(|p| p.extension())
+                .zip(out_video.extension())
+                .is_some_and(|(seg, out)| seg.eq_ignore_ascii_case(out));
+            if seg_files.len() == 1 && !has_audio && same_container {
                 if let Some(parent) = out_video.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::copy(&seg_files[0], &out_video)?;
+                publish_output(&seg_files[0], &out_video, &opts.path)?;
             } else {
-                let ff = find_best_engine("ffmpeg", None)
-                    .map(|e| PathBuf::from(e.executable))
-                    .or(if opts.auto_provision {
-                        ensure_engine("ffmpeg", None, true)
-                            .await
-                            .ok()
-                            .map(|e| PathBuf::from(e.executable))
-                    } else {
-                        None
-                    })
-                    .context("FFmpeg needed locally to concatenate segments")?;
+                let ff = local_ffmpeg(opts.auto_provision).await?;
                 concat_segments(
                     &ff,
                     &seg_files,
                     if has_audio { Some(&opts.path) } else { None },
-                    &out_video,
+                    &staging_video,
                 )
                 .await?;
+                publish_output(&staging_video, &out_video, &opts.path)?;
             }
             output_files.push(out_video.clone());
             video_output = Some(out_video);
         }
     }
 
-    for sess in &synced_sessions {
-        sess.notify_job_finished(&job_id).await;
+    if let Some(vid_path) = opts.to_video.as_ref() {
+        let ff = local_ffmpeg(opts.auto_provision).await?;
+        let fps = opts
+            .fps
+            .or_else(|| blend_probe.as_ref().map(|p| p.fps))
+            .unwrap_or(24);
+        let staged = stage_tmp.path().join("assembled").with_extension(
+            vid_path
+                .extension()
+                .context("Missing --to-video file extension")?,
+        );
+        assemble_image_sequence(
+            &ff,
+            &output_files,
+            fps,
+            &opts.ffmpeg_codec,
+            opts.crf,
+            &staged,
+        )
+        .await?;
+        publish_output(&staged, vid_path, &opts.path)?;
+        video_output = Some(vid_path.clone());
     }
 
     let worker_contribs: Vec<WorkerContribution> = workers

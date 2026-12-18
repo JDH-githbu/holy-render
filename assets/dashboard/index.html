@@ -166,7 +166,7 @@
     </div>
     <div class="header-actions">
       <div class="pill"><span class="dot" id="wsDot"></span><span id="wsLabel">Connecting...</span></div>
-      <a class="btn btn-primary" id="downloadKitBtn" href="/api/export-kit?token=__HOLY_DASHBOARD_TOKEN__" download="holy-render-agent-kit.zip">Download Agent Kit (.zip)</a>
+      <button class="btn btn-primary" id="downloadKitBtn" type="button">Download Agent Kit (.zip)</button>
     </div>
   </header>
 
@@ -254,6 +254,29 @@
 
 <script>
 const HOLY_TOKEN = "__HOLY_DASHBOARD_TOKEN__";
+const kitButton = document.getElementById("downloadKitBtn");
+if (!HOLY_TOKEN) {
+  kitButton.disabled = true;
+  kitButton.textContent = "Read-only LAN view";
+  document.querySelectorAll("button[onclick^='installEngine']").forEach(button => button.remove());
+} else {
+  kitButton.addEventListener("click", async () => {
+    kitButton.disabled = true;
+    try {
+      const response = await fetch("/api/export-kit", {headers: {"x-holy-token": HOLY_TOKEN}});
+      if (!response.ok) throw new Error(await response.text());
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(await response.blob());
+      link.download = "holy-render-agent-kit.zip";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+    } catch (error) {
+      alert("Kit download failed. " + error.message);
+    } finally {
+      kitButton.disabled = false;
+    }
+  });
+}
 const $ = (id) => document.getElementById(id);
 let lastPreviewVersion = 0;
 
@@ -299,6 +322,7 @@ function renderState(s) {
       map.appendChild(div);
     });
   } else {
+    $("tileMap").replaceChildren();
     $("statProgress").textContent = "IDLE";
     $("statJobName").textContent = "Waiting for render job";
     $("statTasks").textContent = (s.total_tasks_served || 0) + " served";
@@ -342,7 +366,7 @@ function renderState(s) {
   er.innerHTML = "";
   const engs = s.engines || [];
   if (engs.length === 0) {
-    er.innerHTML = '<div class="empty">No local Blender/FFmpeg detected yet — click above or Holy Render will auto-install on first job.</div>';
+    er.innerHTML = '<div class="empty">No local Blender or FFmpeg installation detected.</div>';
   } else {
     engs.forEach(e => {
       const chip = document.createElement("div");

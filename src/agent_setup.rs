@@ -80,7 +80,10 @@ pub fn known_targets(roots: &EnvRoots) -> Vec<AgentTargetSpec> {
         AgentTargetSpec {
             id: "antigravity".into(),
             display_name: "Antigravity".into(),
-            config_path: h.join(".gemini").join("antigravity").join("mcp_config.json"),
+            config_path: h
+                .join(".gemini")
+                .join("antigravity")
+                .join("mcp_config.json"),
             detect_dir: h.join(".gemini").join("antigravity"),
             format: ConfigFormat::JsonMcpServers,
             skill_path: Some(
@@ -227,6 +230,7 @@ pub fn inspect_targets(roots: &EnvRoots) -> Vec<AgentTargetStatus> {
 /// Strip JSONC single-line `//`, multi-line `/* ... */` comments, and trailing commas
 /// outside string literals so VS Code / Cursor / Cline JSONC configs parse seamlessly.
 pub fn strip_jsonc(raw: &str) -> String {
+    let raw = raw.trim_start_matches('\u{feff}');
     let bytes = raw.as_bytes();
     let mut no_comments = String::with_capacity(raw.len());
     let mut i = 0;
@@ -234,7 +238,7 @@ pub fn strip_jsonc(raw: &str) -> String {
     let mut escaped = false;
 
     while i < bytes.len() {
-        let ch = bytes[i] as char;
+        let ch = raw[i..].chars().next().expect("nonempty UTF-8 suffix");
         if in_str {
             no_comments.push(ch);
             if escaped {
@@ -244,7 +248,7 @@ pub fn strip_jsonc(raw: &str) -> String {
             } else if ch == '"' {
                 in_str = false;
             }
-            i += 1;
+            i += ch.len_utf8();
             continue;
         }
         if ch == '"' {
@@ -261,12 +265,15 @@ pub fn strip_jsonc(raw: &str) -> String {
             while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 i += 1;
             }
-            i = (i + 2).min(bytes.len());
+            if i + 1 >= bytes.len() {
+                // Keep invalid JSONC invalid so installation cannot overwrite it.
+                return raw.to_owned();
+            }
+            no_comments.push(' ');
+            i += 2;
         } else {
-            // Preserve UTF-8 characters properly
-            let ch_utf = raw[i..].chars().next().unwrap();
-            no_comments.push(ch_utf);
-            i += ch_utf.len_utf8();
+            no_comments.push(ch);
+            i += ch.len_utf8();
         }
     }
 
@@ -386,7 +393,8 @@ pub fn install_target(spec: &AgentTargetSpec, exe_path: &Path) -> Result<SetupAc
         if let Some(parent) = sp.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(sp, EMBEDDED_SKILL_MD)?;
+        create_backup_if_exists(sp, false)?;
+        crate::config::atomic_write_string(sp, EMBEDDED_SKILL_MD)?;
         Some(sp.to_string_lossy().to_string())
     } else {
         None
@@ -419,8 +427,8 @@ pub fn uninstall_target(spec: &AgentTargetSpec) -> Result<SetupActionOutcome> {
 
     let mut removed_skill_path = None;
     if let Some(ref sp) = spec.skill_path {
-        if sp.is_file() {
-            let _ = fs::remove_file(sp);
+        if sp.is_file() && fs::read(sp)? == EMBEDDED_SKILL_MD.as_bytes() {
+            fs::remove_file(sp)?;
             if let Some(parent) = sp.parent() {
                 let _ = fs::remove_dir(parent); // remove if empty
             }
@@ -478,9 +486,12 @@ pub fn install_mcp_json(
     let servers = obj
         .entry(top_key.to_string())
         .or_insert_with(|| serde_json::json!({}));
-    let servers_obj = servers
-        .as_object_mut()
-        .with_context(|| format!("'{top_key}' in {} must be a JSON object", config_path.display()))?;
+    let servers_obj = servers.as_object_mut().with_context(|| {
+        format!(
+            "'{top_key}' in {} must be a JSON object",
+            config_path.display()
+        )
+    })?;
 
     let exe_str = exe_path.to_string_lossy().to_string();
     let entry = if include_stdio_type {
@@ -497,7 +508,10 @@ pub fn install_mcp_json(
     };
 
     servers_obj.insert(MCP_SERVER_NAME.to_string(), entry);
-    fs::write(config_path, serde_json::to_string_pretty(&root)? + "\n")?;
+    crate::config::atomic_write_string(
+        config_path,
+        &(serde_json::to_string_pretty(&root)? + "\n"),
+    )?;
     Ok(())
 }
 
@@ -523,7 +537,10 @@ pub fn uninstall_mcp_json(config_path: &Path, top_key: &str) -> Result<bool> {
         .is_some();
 
     if removed {
-        fs::write(config_path, serde_json::to_string_pretty(&root)? + "\n")?;
+        crate::config::atomic_write_string(
+            config_path,
+            &(serde_json::to_string_pretty(&root)? + "\n"),
+        )?;
     }
     Ok(removed)
 }
@@ -556,8 +573,11 @@ pub fn install_mcp_toml(config_path: &Path, exe_path: &Path) -> Result<()> {
     args.push(Value::from("mcp"));
     entry["args"] = Item::Value(Value::Array(args));
 
-    doc["mcp_servers"][MCP_SERVER_NAME] = Item::Table(entry);
-    fs::write(config_path, doc.to_string())?;
+    let servers = doc["mcp_servers"]
+        .as_table_mut()
+        .context("Codex mcp_servers must be a TOML table")?;
+    servers.insert(MCP_SERVER_NAME, Item::Table(entry));
+    crate::config::atomic_write_string(config_path, &doc.to_string())?;
     Ok(())
 }
 
@@ -574,7 +594,7 @@ pub fn uninstall_mcp_toml(config_path: &Path) -> Result<bool> {
         .is_some();
 
     if removed {
-        fs::write(config_path, doc.to_string())?;
+        crate::config::atomic_write_string(config_path, &doc.to_string())?;
     }
     Ok(removed)
 }
@@ -615,11 +635,17 @@ pub fn add_dir_to_user_path(dir: &Path) -> Result<bool> {
         .get_raw_value("Path")
         .map(|rv| rv.vtype == RegType::REG_EXPAND_SZ)
         .unwrap_or(false);
-    let current: String = env.get_value("Path").unwrap_or_default();
+    let current: String = match env.get_value("Path") {
+        Ok(value) => value,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
 
-    let exists = current
-        .split(';')
-        .any(|p| p.trim().trim_end_matches('\\').eq_ignore_ascii_case(&dir_str));
+    let exists = current.split(';').any(|p| {
+        p.trim()
+            .trim_end_matches('\\')
+            .eq_ignore_ascii_case(&dir_str)
+    });
     if exists {
         return Ok(false);
     }
@@ -654,7 +680,11 @@ pub fn remove_dir_from_user_path(dir: &Path) -> Result<bool> {
         .get_raw_value("Path")
         .map(|rv| rv.vtype == RegType::REG_EXPAND_SZ)
         .unwrap_or(false);
-    let current: String = env.get_value("Path").unwrap_or_default();
+    let current: String = match env.get_value("Path") {
+        Ok(value) => value,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
     let parts: Vec<&str> = current
         .split(';')
         .filter(|p| !p.trim().is_empty())
@@ -662,7 +692,11 @@ pub fn remove_dir_from_user_path(dir: &Path) -> Result<bool> {
     let filtered: Vec<&str> = parts
         .iter()
         .copied()
-        .filter(|p| !p.trim().trim_end_matches('\\').eq_ignore_ascii_case(&dir_str))
+        .filter(|p| {
+            !p.trim()
+                .trim_end_matches('\\')
+                .eq_ignore_ascii_case(&dir_str)
+        })
         .collect();
 
     if filtered.len() == parts.len() {
@@ -714,7 +748,13 @@ pub fn run_batch_setup(
                 let is_detected = spec.detect_dir.exists() || spec.config_path.exists();
                 let is_installed = is_mcp_installed(&spec.config_path, spec.format);
                 if uninstall {
-                    if is_installed || spec.skill_path.as_ref().map(|p| p.is_file()).unwrap_or(false) {
+                    if is_installed
+                        || spec
+                            .skill_path
+                            .as_ref()
+                            .map(|p| p.is_file())
+                            .unwrap_or(false)
+                    {
                         selected.push(spec);
                     }
                 } else if is_detected {
@@ -814,7 +854,10 @@ pub async fn run_interactive_wizard(exe_path: &Path, config_paths: &[PathBuf]) -
             match verify_cluster_connection(config_paths, &[], 4).await {
                 Ok(rep) => {
                     println!("Cluster ID : {}", rep.cluster_id);
-                    println!("Local PC   : {} ({} pts)", rep.local_node.hostname, rep.local_node.compute_score);
+                    println!(
+                        "Local PC   : {} ({} pts)",
+                        rep.local_node.hostname, rep.local_node.compute_score
+                    );
                     if rep.hosts.is_empty() {
                         println!("Result     : No remote Host PC responded yet.");
                         println!("Tip        : Start `holy-render.exe host` on your powerful PC on the same LAN.");
@@ -874,7 +917,8 @@ pub async fn run_interactive_wizard(exe_path: &Path, config_paths: &[PathBuf]) -
         }
 
         if upper == "UA" {
-            let confirm = prompt_line("Remove holy-render from ALL IDEs, skills, and user PATH? (y/N) > ")?;
+            let confirm =
+                prompt_line("Remove holy-render from ALL IDEs, skills, and user PATH? (y/N) > ")?;
             if confirm.trim().eq_ignore_ascii_case("y") {
                 let outcomes = run_batch_setup(&roots, &exe_canon, "all", None, true)?;
                 for o in &outcomes {
@@ -892,14 +936,17 @@ pub async fn run_interactive_wizard(exe_path: &Path, config_paths: &[PathBuf]) -
         }
 
         if upper == "U" {
-            let picks = prompt_line("Enter IDE number(s) to uninstall (e.g. 1,4) or C for custom path > ")?;
+            let picks =
+                prompt_line("Enter IDE number(s) to uninstall (e.g. 1,4) or C for custom path > ")?;
             let picks_t = picks.trim();
             if picks_t.eq_ignore_ascii_case("c") {
                 let p = prompt_line("Enter full path to MCP JSON config file > ")?;
                 let pb = PathBuf::from(p.trim().trim_matches('"'));
                 match uninstall_mcp_json(&pb, "mcpServers") {
                     Ok(true) => println!("  [REMOVED] holy-render removed from {}", pb.display()),
-                    Ok(false) => println!("  [INFO] holy-render was not present in {}", pb.display()),
+                    Ok(false) => {
+                        println!("  [INFO] holy-render was not present in {}", pb.display())
+                    }
                     Err(e) => println!("  [ERR] {e}"),
                 }
             } else {
@@ -923,7 +970,10 @@ pub async fn run_interactive_wizard(exe_path: &Path, config_paths: &[PathBuf]) -
         for idx in indices {
             match install_target(&specs[idx], &exe_canon) {
                 Ok(o) => {
-                    println!("  [OK] Installed into {} -> {}", o.display_name, o.config_path);
+                    println!(
+                        "  [OK] Installed into {} -> {}",
+                        o.display_name, o.config_path
+                    );
                     if let Some(bak) = o.backup_path {
                         println!("       Backup saved: {bak}");
                     }
@@ -935,10 +985,10 @@ pub async fn run_interactive_wizard(exe_path: &Path, config_paths: &[PathBuf]) -
             }
         }
         let add_p = prompt_line("Also add holy-render folder to user PATH? (Y/n) > ")?;
-        if !add_p.trim().eq_ignore_ascii_case("n") {
-            if add_dir_to_user_path(&exe_dir).unwrap_or(false) {
-                println!("  [OK] Added {} to user PATH.", exe_dir.display());
-            }
+        if !add_p.trim().eq_ignore_ascii_case("n")
+            && add_dir_to_user_path(&exe_dir).unwrap_or(false)
+        {
+            println!("  [OK] Added {} to user PATH.", exe_dir.display());
         }
         let _ = prompt_line("\nDone! Restart your IDE/agent to load MCP. Press Enter...");
     }

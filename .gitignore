@@ -9,6 +9,7 @@ host.json
 *.cluster.json
 holy-render-agent-kit*.zip
 *.holy-render.bak
+*.holy-render.uninstall.bak
 
 # Local test/render outputs
 /renders/

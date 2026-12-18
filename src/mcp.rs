@@ -31,7 +31,7 @@ pub async fn run_mcp_stdio_server(config_paths: Vec<PathBuf>) -> Result<()> {
         }
     });
 
-    let mut inflight = Vec::new();
+    let mut inflight = tokio::task::JoinSet::new();
 
     while let Ok(Some(line)) = lines.next_line().await {
         let trimmed = line.trim();
@@ -53,17 +53,16 @@ pub async fn run_mcp_stdio_server(config_paths: Vec<PathBuf>) -> Result<()> {
 
         let tx_c = resp_tx.clone();
         let cfg_c = Arc::clone(&cfg_shared);
-        inflight.push(tokio::spawn(async move {
+        while inflight.try_join_next().is_some() {}
+        inflight.spawn(async move {
             if let Some(resp) = handle_mcp_request(req, &cfg_c).await {
                 let _ = tx_c.send(resp);
             }
-        }));
+        });
     }
 
     // Wait for all in-flight requests to finish before closing stdout cleanly on stdin EOF
-    for h in inflight {
-        let _ = h.await;
-    }
+    while inflight.join_next().await.is_some() {}
     drop(resp_tx);
     let _ = writer_task.await;
     Ok(())
@@ -79,14 +78,22 @@ async fn write_json_line<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, val: &Valu
 
 pub async fn handle_mcp_request(req: Value, config_paths: &[PathBuf]) -> Option<Value> {
     let id = req.get("id").cloned();
+    if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || !req.get("method").is_some_and(Value::is_string)
+        || id
+            .as_ref()
+            .is_some_and(|v| !v.is_null() && !v.is_number() && !v.is_string())
+    {
+        return Some(
+            json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "Invalid Request"}}),
+        );
+    }
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
     // JSON-RPC 2.0 specification: ANY message without an "id" member is a Notification
     // and MUST NOT receive a response!
-    let Some(id_val) = id else {
-        return None;
-    };
+    let id_val = id?;
 
     match method {
         "initialize" => {
@@ -124,7 +131,10 @@ pub async fn handle_mcp_request(req: Value, config_paths: &[PathBuf]) -> Option<
         })),
         "tools/call" => {
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             let result = dispatch_tool_call(tool_name, args, config_paths).await;
             match result {
                 Ok(payload) => Some(json!({
@@ -221,6 +231,7 @@ pub fn mcp_tool_definitions() -> Value {
                     "out_path": { "type": "string", "description": "Output video path or directory" },
                     "codec": { "type": "string", "description": "Video codec: auto (NVENC/libx264), libx264, libx265, h264_nvenc, hevc_nvenc" },
                     "crf": { "type": "integer", "description": "Quality CRF/CQ value (default 20)" },
+                    "require_remote": { "type": "boolean", "description": "Require an available host" },
                     "local": { "type": "string", "enum": ["auto", "on", "off"] }
                 }
             }
@@ -239,6 +250,7 @@ pub fn mcp_tool_definitions() -> Value {
                     "cmd": { "type": "string", "description": "Command template using {input}, {output}, {output_dir}, {frame}, {start}, {end}, {threads}" },
                     "preset": { "type": "string", "enum": ["after-effects", "cinema4d", "maya", "houdini", "hyperframes"] },
                     "format": { "type": "string", "description": "Output file extension (e.g. png, jpg, txt)" },
+                    "require_remote": { "type": "boolean", "description": "Require an available host" },
                     "local": { "type": "string", "enum": ["auto", "on", "off"] }
                 }
             }
@@ -258,11 +270,17 @@ pub fn mcp_tool_definitions() -> Value {
     ])
 }
 
-async fn dispatch_tool_call(
-    tool: &str,
-    args: Value,
-    config_paths: &[PathBuf],
-) -> Result<Value> {
+fn optional_integer<T: TryFrom<u64>>(args: &Value, key: &str) -> Result<Option<T>> {
+    args.get(key)
+        .map(|v| {
+            v.as_u64()
+                .and_then(|n| T::try_from(n).ok())
+                .ok_or_else(|| anyhow::anyhow!("Invalid or out-of-range integer for '{key}'"))
+        })
+        .transpose()
+}
+
+async fn dispatch_tool_call(tool: &str, args: Value, config_paths: &[PathBuf]) -> Result<Value> {
     match tool {
         "holy_status" | "holy_connect" => {
             let timeout = args
@@ -301,23 +319,32 @@ async fn dispatch_tool_call(
             );
             let opts = RenderOptions {
                 path,
-                sync_dir: args.get("sync_dir").and_then(|v| v.as_str()).map(PathBuf::from),
+                sync_dir: args
+                    .get("sync_dir")
+                    .and_then(|v| v.as_str())
+                    .map(PathBuf::from),
                 out_dir,
                 engine: Some("blender".into()),
-                frames: args.get("frames").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                frames: args
+                    .get("frames")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
                 split_mode: SplitMode::parse(
                     args.get("split").and_then(|v| v.as_str()).unwrap_or("auto"),
                 )?,
                 local_mode: LocalMode::parse(
                     args.get("local").and_then(|v| v.as_str()).unwrap_or("auto"),
                 )?,
-                samples: args.get("samples").and_then(|v| v.as_u64()).map(|n| n as u32),
+                samples: optional_integer(&args, "samples")?,
                 device: "auto".into(),
                 format: None,
                 res_x: None,
                 res_y: None,
-                to_video: args.get("to_video").and_then(|v| v.as_str()).map(PathBuf::from),
-                fps: args.get("fps").and_then(|v| v.as_u64()).map(|n| n as u32),
+                to_video: args
+                    .get("to_video")
+                    .and_then(|v| v.as_str())
+                    .map(PathBuf::from),
+                fps: optional_integer(&args, "fps")?,
                 ffmpeg_codec: "auto".into(),
                 crf: 20,
                 custom_cmd: None,
@@ -368,12 +395,15 @@ async fn dispatch_tool_call(
                     .and_then(|v| v.as_str())
                     .unwrap_or("auto")
                     .to_string(),
-                crf: args.get("crf").and_then(|v| v.as_u64()).unwrap_or(20) as u8,
+                crf: optional_integer(&args, "crf")?.unwrap_or(20),
                 custom_cmd: None,
                 custom_preset: None,
                 auto_provision: true,
                 pack_assets: false,
-                require_remote: false,
+                require_remote: args
+                    .get("require_remote")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 timeout_secs: 4,
                 explicit_hosts: Vec::new(),
                 ndjson_progress: false,
@@ -394,28 +424,46 @@ async fn dispatch_tool_call(
             );
             let opts = RenderOptions {
                 path,
-                sync_dir: args.get("sync_dir").and_then(|v| v.as_str()).map(PathBuf::from),
+                sync_dir: args
+                    .get("sync_dir")
+                    .and_then(|v| v.as_str())
+                    .map(PathBuf::from),
                 out_dir,
                 engine: Some("custom".into()),
-                frames: args.get("frames").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                frames: args
+                    .get("frames")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
                 split_mode: SplitMode::Frames,
                 local_mode: LocalMode::parse(
                     args.get("local").and_then(|v| v.as_str()).unwrap_or("auto"),
                 )?,
                 samples: None,
                 device: "auto".into(),
-                format: args.get("format").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                format: args
+                    .get("format")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
                 res_x: None,
                 res_y: None,
                 to_video: None,
                 fps: None,
                 ffmpeg_codec: "auto".into(),
                 crf: 20,
-                custom_cmd: args.get("cmd").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                custom_preset: args.get("preset").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                custom_cmd: args
+                    .get("cmd")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                custom_preset: args
+                    .get("preset")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
                 auto_provision: false,
                 pack_assets: false,
-                require_remote: false,
+                require_remote: args
+                    .get("require_remote")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 timeout_secs: 4,
                 explicit_hosts: Vec::new(),
                 ndjson_progress: false,
@@ -424,12 +472,14 @@ async fn dispatch_tool_call(
             Ok(serde_json::to_value(summary)?)
         }
         "holy_engines" => {
-            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("list");
             if action == "install" {
-                let eng = args
-                    .get("engine")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| anyhow::anyhow!("Missing 'engine' argument (blender or ffmpeg)"))?;
+                let eng = args.get("engine").and_then(|v| v.as_str()).ok_or_else(|| {
+                    anyhow::anyhow!("Missing 'engine' argument (blender or ffmpeg)")
+                })?;
                 let ver = args.get("version").and_then(|v| v.as_str());
                 let inst = ensure_engine(eng, ver, true).await?;
                 Ok(json!({ "ok": true, "installed": inst }))

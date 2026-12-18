@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use std::collections::HashMap;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
@@ -138,7 +139,10 @@ fn detect_gpus() -> Vec<GpuInfo> {
 
 fn detect_nvidia_smi() -> Vec<GpuInfo> {
     let output = Command::new("nvidia-smi")
-        .args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
+        .args([
+            "--query-gpu=name,memory.total",
+            "--format=csv,noheader,nounits",
+        ])
         .output();
 
     let Ok(out) = output else {
@@ -181,9 +185,9 @@ fn read_windows_registry_vram_map() -> HashMap<String, u64> {
 
     let mut map = HashMap::new();
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let Ok(class_key) = hklm.open_subkey(
-        r"SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}",
-    ) else {
+    let Ok(class_key) = hklm
+        .open_subkey(r"SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}")
+    else {
         return map;
     };
 
@@ -304,10 +308,11 @@ fn infer_gpu_backends(gpus: &[GpuInfo]) -> Vec<String> {
             if !backends.contains(&"HIP".to_string()) {
                 backends.push("HIP".to_string());
             }
-        } else if g.vendor == "Intel" && lower.contains("arc") {
-            if !backends.contains(&"ONEAPI".to_string()) {
-                backends.push("ONEAPI".to_string());
-            }
+        } else if g.vendor == "Intel"
+            && lower.contains("arc")
+            && !backends.contains(&"ONEAPI".to_string())
+        {
+            backends.push("ONEAPI".to_string());
         }
     }
     backends.push("CPU".to_string());

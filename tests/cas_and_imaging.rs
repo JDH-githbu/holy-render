@@ -33,7 +33,9 @@ fn cas_dedup_streaming_integrity_hardlinks_and_lru_eviction() {
     let raw_len = rec.finish().unwrap();
     assert_eq!(raw_len, 1500);
     assert!(store.has_blob(&hash_a));
-    assert!(store.missing_hashes(&[hash_a.clone()]).is_empty());
+    assert!(store
+        .missing_hashes(std::slice::from_ref(&hash_a))
+        .is_empty());
 
     // 1b. Zstd decompression bomb protection: 256 KiB of zeroes compresses tiny,
     // MUST abort immediately when limit is 1024 bytes!
@@ -43,7 +45,8 @@ fn cas_dedup_streaming_integrity_hardlinks_and_lru_eviction() {
     assert!(decompress_bytes_zstd_limited(&bomb_zstd, 1024).is_err());
 
     let bomb_hash = blake3::hash(&bomb_raw).to_hex().to_string();
-    let mut bomb_rec = StreamingBlobReceiver::start(store.clone(), bomb_hash.clone(), 1024).unwrap();
+    let mut bomb_rec =
+        StreamingBlobReceiver::start(store.clone(), bomb_hash.clone(), 1024).unwrap();
     assert!(
         bomb_rec.write_zstd_chunk(&bomb_zstd).is_err() || bomb_rec.finish().is_err(),
         "streaming blob receiver must reject decompression bomb exceeding declared raw_size"
@@ -52,7 +55,8 @@ fn cas_dedup_streaming_integrity_hardlinks_and_lru_eviction() {
 
     // 2. Corrupted stream MUST fail integrity check and NOT enter CAS
     let wrong_hash = "f".repeat(64);
-    let mut bad_rec = StreamingBlobReceiver::start(store.clone(), wrong_hash.clone(), 1500).unwrap();
+    let mut bad_rec =
+        StreamingBlobReceiver::start(store.clone(), wrong_hash.clone(), 1500).unwrap();
     bad_rec.write_zstd_chunk(&zstd_a).unwrap();
     assert!(bad_rec.finish().is_err());
     assert!(!store.has_blob(&wrong_hash));
@@ -61,7 +65,11 @@ fn cas_dedup_streaming_integrity_hardlinks_and_lru_eviction() {
     let proj_dir = tmp.path().join("proj");
     fs::create_dir_all(proj_dir.join("textures")).unwrap();
     fs::write(proj_dir.join("scene.blend"), &payload_a).unwrap();
-    fs::write(proj_dir.join("textures").join("albedo.png"), b"texture-data").unwrap();
+    fs::write(
+        proj_dir.join("textures").join("albedo.png"),
+        b"texture-data",
+    )
+    .unwrap();
 
     let (manifest, hash_map, entry_rel) =
         build_manifest_for_input(&proj_dir.join("scene.blend"), Some(&proj_dir)).unwrap();
@@ -76,7 +84,9 @@ fn cas_dedup_streaming_integrity_hardlinks_and_lru_eviction() {
     }
 
     let ws_dir = tmp.path().join("materialized_ws");
-    store.materialize_manifest(&manifest, &ws_dir, true).unwrap();
+    store
+        .materialize_manifest(&manifest, &ws_dir, true)
+        .unwrap();
     assert_eq!(fs::read(ws_dir.join("scene.blend")).unwrap(), payload_a);
     assert_eq!(
         fs::read(ws_dir.join("textures").join("albedo.png")).unwrap(),
@@ -183,13 +193,19 @@ fn blender_tile_grid_and_stitching_are_pixel_exact() {
             }
         }
     }
-    assert_eq!(diff_pixels, 0, "Stitched image must match reference with 0 pixel differences");
+    assert_eq!(
+        diff_pixels, 0,
+        "Stitched image must match reference with 0 pixel differences"
+    );
 
     // Also verify stitching directly to JPEG (RGBA8 -> RGB8) and 1px-short border tile edge clamping (no black gap!)
     let stitched_jpg = tmp.path().join("stitched.jpg");
     stitch_tiles(width, height, &tile_files, &stitched_jpg)
         .expect("stitch_tiles to .jpg must convert RGBA8->RGB8 cleanly");
-    assert_eq!(image::open(&stitched_jpg).unwrap().to_rgb8().dimensions(), (width, height));
+    assert_eq!(
+        image::open(&stitched_jpg).unwrap().to_rgb8().dimensions(),
+        (width, height)
+    );
 
     let short_tile_path = tmp.path().join("short_tile.png");
     let short_img = RgbaImage::from_pixel(15, 15, Rgba([200, 150, 100, 255]));
@@ -257,7 +273,8 @@ fn blender_cycles_32bit_exr_weighted_sample_averaging_is_mathematically_exact() 
     assert!(p0[0] > 200 && p0[1] > 100 && p0[3] == 255);
 
     let jpg_out = tmp.path().join("tonemapped.jpg");
-    tonemap_exr_to_png(&merged, &jpg_out).expect("tonemap to JPEG must convert RGBA8->RGB8 cleanly");
+    tonemap_exr_to_png(&merged, &jpg_out)
+        .expect("tonemap to JPEG must convert RGBA8->RGB8 cleanly");
     let jpg_img = image::open(&jpg_out).unwrap().to_rgb8();
     assert_eq!(jpg_img.dimensions(), (w as u32, h as u32));
 }
@@ -380,7 +397,10 @@ fn ffmpeg_segment_planning_and_custom_presets_work_accurately() {
 
     assert_eq!(normalize_host_addr("::1", 47920), "[::1]:47920");
     assert_eq!(normalize_host_addr("[::1]:47920", 47920), "[::1]:47920");
-    assert_eq!(normalize_host_addr("192.168.1.5", 47920), "192.168.1.5:47920");
+    assert_eq!(
+        normalize_host_addr("192.168.1.5", 47920),
+        "192.168.1.5:47920"
+    );
     assert_eq!(normalize_host_addr("my-pc", 47920), "my-pc:47920");
 
     let mut frame_paths = vec![
@@ -406,7 +426,11 @@ fn ffmpeg_segment_planning_and_custom_presets_work_accurately() {
     fs::create_dir_all(hf_tmp.path().join("node_modules/pkg")).unwrap();
     fs::write(hf_tmp.path().join("node_modules/pkg/big.js"), "skip me").unwrap();
     fs::create_dir_all(hf_tmp.path().join(".hyperframes/artifacts")).unwrap();
-    fs::write(hf_tmp.path().join(".hyperframes/artifacts/snap.png"), "skip").unwrap();
+    fs::write(
+        hf_tmp.path().join(".hyperframes/artifacts/snap.png"),
+        "skip",
+    )
+    .unwrap();
     fs::create_dir_all(hf_tmp.path().join("renders")).unwrap();
     fs::write(hf_tmp.path().join("renders/old.mp4"), "skip").unwrap();
 
@@ -449,7 +473,8 @@ fn parallel_multithreaded_zip_extraction_full_and_filtered() {
         for i in 0..240 {
             let name = format!("ffmpeg-pkg/doc/sub{}/manual_{i:03}.html", i % 6);
             zw.start_file(name, opts).unwrap();
-            zw.write_all(format!("<html>doc {i}</html>").as_bytes()).unwrap();
+            zw.write_all(format!("<html>doc {i}</html>").as_bytes())
+                .unwrap();
         }
         zw.finish().unwrap();
     }
@@ -463,7 +488,10 @@ fn parallel_multithreaded_zip_extraction_full_and_filtered() {
     );
     for i in 0..240 {
         let p = full_dir.join(format!("ffmpeg-pkg/doc/sub{}/manual_{i:03}.html", i % 6));
-        assert_eq!(fs::read_to_string(p).unwrap(), format!("<html>doc {i}</html>"));
+        assert_eq!(
+            fs::read_to_string(p).unwrap(),
+            format!("<html>doc {i}</html>")
+        );
     }
 
     // 2. Filtered extraction (.exe only) skips all 240 HTML docs!
@@ -509,7 +537,10 @@ fn lan_interface_classification_separates_mesh_vpn_from_local_hypervisors() {
 
     // WSL / Hyper-V / Docker -> virtual=true, vpn=false (excluded from host_hints!)
     for (name, ip) in [
-        ("vEthernet (WSL (Hyper-V firewall))", Ipv4Addr::new(172, 20, 240, 1)),
+        (
+            "vEthernet (WSL (Hyper-V firewall))",
+            Ipv4Addr::new(172, 20, 240, 1),
+        ),
         ("vEthernet (Default Switch)", Ipv4Addr::new(172, 22, 192, 1)),
         ("docker0", Ipv4Addr::new(172, 17, 0, 1)),
     ] {
@@ -534,7 +565,8 @@ fn atomic_zip_extraction_cleans_up_on_corrupt_archive_and_leaves_no_partial_dest
     {
         let f = fs::File::create(&zip_path).unwrap();
         let mut zw = ZipWriter::new(f);
-        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
         // First entry is valid (simulating blender.exe written first by thread 0)
         zw.start_file("blender-4.3/blender.exe", opts).unwrap();

@@ -213,7 +213,9 @@ pub struct TaskDispatch {
 /// are streamed in <= 2 MiB chunks so frames never hit MAX_FRAME_BYTES.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WireMsg {
-    Ping { seq: u64 },
+    Ping {
+        seq: u64,
+    },
     Pong {
         seq: u64,
         hardware: NodeHardware,
