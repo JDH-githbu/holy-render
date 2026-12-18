@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use sysinfo::System;
@@ -29,38 +31,60 @@ pub struct NodeHardware {
     pub compute_score: u32,
 }
 
-impl NodeHardware {
-    pub fn probe() -> Self {
+/// Persistent `sysinfo::System` so CPU usage is computed as a genuine delta across samples
+/// instead of returning 0% on a freshly instantiated `System::new_all()`.
+static SYSINFO_STATE: OnceLock<Mutex<System>> = OnceLock::new();
+/// Cached static GPU detection (GPUs don't hot-swap mid-run; avoids spawning nvidia-smi/PowerShell every 3s!).
+static CACHED_GPUS: OnceLock<Vec<GpuInfo>> = OnceLock::new();
+
+fn with_persistent_system<R>(f: impl FnOnce(&mut System) -> R) -> R {
+    let lock = SYSINFO_STATE.get_or_init(|| {
         let mut sys = System::new_all();
         sys.refresh_cpu_usage();
-        sys.refresh_memory();
+        // Initial baseline delta wait so even the very first probe reports accurate real CPU%
+        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+        sys.refresh_cpu_usage();
+        Mutex::new(sys)
+    });
+    let mut guard = lock.lock().expect("sysinfo mutex poisoned");
+    guard.refresh_cpu_usage();
+    guard.refresh_memory();
+    f(&mut guard)
+}
 
+impl NodeHardware {
+    pub fn probe() -> Self {
         let hostname = machine_hostname();
-        let logical_cores = sys.cpus().len().max(1);
-        let physical_cores = sys.physical_core_count().unwrap_or(logical_cores).max(1);
-        let cpu_brand = sys
-            .cpus()
-            .first()
-            .map(|c| c.brand().trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Unknown CPU".to_string());
+        let (logical_cores, physical_cores, cpu_brand, total_ram_mb, used_ram_mb, cpu_usage_pct) =
+            with_persistent_system(|sys| {
+                let logical = sys.cpus().len().max(1);
+                let physical = sys.physical_core_count().unwrap_or(logical).max(1);
+                let brand = sys
+                    .cpus()
+                    .first()
+                    .map(|c| c.brand().trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Unknown CPU".to_string());
+                let tot_ram = sys.total_memory() / (1024 * 1024);
+                let used_ram = sys.used_memory() / (1024 * 1024);
+                let cpu_pct = if !sys.cpus().is_empty() {
+                    sys.cpus().iter().map(|c| c.cpu_usage()).sum::<f32>() / sys.cpus().len() as f32
+                } else {
+                    0.0
+                };
+                (logical, physical, brand, tot_ram, used_ram, cpu_pct)
+            });
 
-        let total_ram_mb = sys.total_memory() / (1024 * 1024);
-        let used_ram_mb = sys.used_memory() / (1024 * 1024);
         let ram_usage_pct = if total_ram_mb > 0 {
             (used_ram_mb as f32 / total_ram_mb as f32) * 100.0
         } else {
             0.0
         };
-        let cpu_usage_pct = if !sys.cpus().is_empty() {
-            sys.cpus().iter().map(|c| c.cpu_usage()).sum::<f32>() / sys.cpus().len() as f32
-        } else {
-            0.0
-        };
 
-        let gpus = detect_gpus();
+        let gpus = CACHED_GPUS.get_or_init(detect_gpus).clone();
         let gpu_backends = infer_gpu_backends(&gpus);
-        let compute_score = calculate_compute_score(physical_cores, logical_cores, total_ram_mb, &gpus);
+        let compute_score =
+            calculate_compute_score(physical_cores, logical_cores, total_ram_mb, &gpus);
 
         Self {
             hostname,
@@ -148,10 +172,51 @@ fn detect_nvidia_smi() -> Vec<GpuInfo> {
     res
 }
 
+/// Read exact 64-bit `qwMemorySize` from Windows display class registry keys
+/// to bypass the 4 GB (`u32`) truncation limitation of WMI `Win32_VideoController.AdapterRAM` on AMD/Intel GPUs!
+#[cfg(windows)]
+fn read_windows_registry_vram_map() -> HashMap<String, u64> {
+    use winreg::enums::*;
+    use winreg::RegKey;
+
+    let mut map = HashMap::new();
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let Ok(class_key) = hklm.open_subkey(
+        r"SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}",
+    ) else {
+        return map;
+    };
+
+    for sub_name in class_key.enum_keys().flatten() {
+        if !sub_name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(sub) = class_key.open_subkey(&sub_name) else {
+            continue;
+        };
+        let desc: String = sub
+            .get_value("DriverDesc")
+            .or_else(|_| sub.get_value("HardwareInformation.AdapterString"))
+            .unwrap_or_default();
+        if desc.trim().is_empty() {
+            continue;
+        }
+        if let Ok(qword_bytes) = sub.get_value::<u64, _>("HardwareInformation.qwMemorySize") {
+            let mb = qword_bytes / (1024 * 1024);
+            if mb > 0 {
+                map.insert(desc.trim().to_lowercase(), mb);
+            }
+        }
+    }
+    map
+}
+
 #[cfg(windows)]
 fn detect_windows_gpus() -> Vec<GpuInfo> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let reg_vram = read_windows_registry_vram_map();
 
     let output = Command::new("powershell")
         .creation_flags(CREATE_NO_WINDOW)
@@ -182,12 +247,23 @@ fn detect_windows_gpus() -> Vec<GpuInfo> {
         if name.is_empty() || name.to_lowercase().contains("microsoft basic") {
             continue;
         }
-        let vram_bytes = parts
+        let wmi_vram_mb = parts
             .next()
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
+            .unwrap_or(0)
+            / (1024 * 1024);
         let lower = name.to_lowercase();
-        let vendor = if lower.contains("nvidia") || lower.contains("geforce") || lower.contains("rtx") || lower.contains("gtx") {
+        let vram_mb = reg_vram
+            .get(&lower)
+            .copied()
+            .unwrap_or(wmi_vram_mb)
+            .max(wmi_vram_mb);
+
+        let vendor = if lower.contains("nvidia")
+            || lower.contains("geforce")
+            || lower.contains("rtx")
+            || lower.contains("gtx")
+        {
             "NVIDIA"
         } else if lower.contains("amd") || lower.contains("radeon") {
             "AMD"
@@ -199,7 +275,7 @@ fn detect_windows_gpus() -> Vec<GpuInfo> {
         res.push(GpuInfo {
             name,
             vendor: vendor.to_string(),
-            vram_mb: vram_bytes / (1024 * 1024),
+            vram_mb,
         });
     }
     res
@@ -260,14 +336,17 @@ pub fn calculate_compute_score(
             950
         } else if l.contains("rtx") {
             650
-        } else if l.contains("gtx") || l.contains("rx 7900") || l.contains("rx 7800") || l.contains("rx 6900") {
+        } else if l.contains("gtx")
+            || l.contains("rx 7900")
+            || l.contains("rx 7800")
+            || l.contains("rx 6900")
+        {
             450
         } else if l.contains("radeon") && !l.contains("graphics") {
             300
         } else if l.contains("arc") {
             350
         } else {
-            // Integrated GPU
             40
         };
         let vram_bonus = ((g.vram_mb / 1024).min(48) as u32) * 20;

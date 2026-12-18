@@ -72,6 +72,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             if args.dashboard_lan {
                 host_cfg.dashboard_bind_lan = true;
             }
+            if let Some(mc) = args.max_concurrency {
+                host_cfg.max_concurrent_tasks = mc.max(1);
+            }
 
             let running = start_host_daemon(HostRuntimeOptions {
                 config: host_cfg,

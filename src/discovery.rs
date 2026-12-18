@@ -599,7 +599,10 @@ async fn udp_discover_stream(
                             }
                         }
                     }
-                    _ => break,
+                    // On Windows, ICMP Port Unreachable from a non-listening peer produces WSAECONNRESET (10054)
+                    // on recv_from — MUST continue listening so other LAN hosts can still answer!
+                    Ok(Err(_)) => continue,
+                    Err(_) => break,
                 }
             }
         }));
@@ -619,11 +622,26 @@ fn bind_ephemeral_udp(bind_ip: Ipv4Addr) -> Result<UdpSocket> {
     Ok(UdpSocket::from_std(std_sock)?)
 }
 
+/// Normalize IPv4, bracketed/bare IPv6, or hostname into `host:port`.
 pub fn normalize_host_addr(raw: &str, default_port: u16) -> String {
     let trimmed = raw.trim();
-    if trimmed.contains(':') {
-        trimmed.to_string()
-    } else {
-        format!("{trimmed}:{default_port}")
+    // Already valid SocketAddr (handles `127.0.0.1:47920` and `[::1]:47920`)
+    if trimmed.parse::<SocketAddr>().is_ok() {
+        return trimmed.to_string();
     }
+    // Bare IPv6 address (e.g. `::1`, `fe80::1`) -> wrap in brackets `[::1]:47920`
+    if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        return format!("[{trimmed}]:{default_port}");
+    }
+    // Bracketed IPv6 without port (e.g. `[::1]`)
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        return format!("{trimmed}:{default_port}");
+    }
+    // Hostname:port or IPv4:port (single colon followed by numeric port)
+    if let Some((_, port_part)) = trimmed.rsplit_once(':') {
+        if !trimmed.starts_with('[') && port_part.parse::<u16>().is_ok() && !trimmed[..trimmed.len() - port_part.len() - 1].contains(':') {
+            return trimmed.to_string();
+        }
+    }
+    format!("{trimmed}:{default_port}")
 }

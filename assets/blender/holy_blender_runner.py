@@ -175,6 +175,22 @@ def cmd_pack(args):
     print("HOLY_PACK " + json.dumps(result), flush=True)
 
 
+def normalize_blender_format(fmt: str) -> str:
+    m = {
+        "JPG": "JPEG",
+        "JPEG": "JPEG",
+        "TIF": "TIFF",
+        "TIFF": "TIFF",
+        "EXR": "OPEN_EXR",
+        "OPEN_EXR": "OPEN_EXR",
+        "OPEN_EXR_MULTILAYER": "OPEN_EXR_MULTILAYER",
+        "PNG": "PNG",
+        "BMP": "BMP",
+        "WEBP": "WEBP",
+    }
+    return m.get(fmt.strip().upper(), fmt.strip().upper())
+
+
 def cmd_render(args):
     t0 = time.monotonic()
     scene = bpy.context.scene
@@ -209,6 +225,9 @@ def cmd_render(args):
         render.border_max_x = float(args["max_x"])
         render.border_min_y = float(args["min_y"])
         render.border_max_y = float(args["max_y"])
+        # Disable per-tile OIDN denoising so individual tile borders never exhibit seam lines
+        if render.engine == "CYCLES":
+            scene.cycles.use_denoising = False
         render.image_settings.file_format = "PNG"
         render.image_settings.color_mode = "RGBA"
         render.image_settings.color_depth = "8"
@@ -228,7 +247,7 @@ def cmd_render(args):
         render.use_crop_to_border = False
         fmt = args.get("format")
         if fmt:
-            render.image_settings.file_format = fmt.upper()
+            render.image_settings.file_format = normalize_blender_format(fmt)
         elif render.image_settings.file_format in ("FFMPEG", "AVI_JPEG", "AVI_RAW"):
             # Individual frames should be lossless images; coordinator assembles video
             render.image_settings.file_format = "PNG"
@@ -263,7 +282,7 @@ def cmd_finalize_exr(args):
     t0 = time.monotonic()
     in_exr = os.path.abspath(args["input"])
     out_path = os.path.abspath(args["output"])
-    fmt = args.get("format", "PNG").upper()
+    fmt = normalize_blender_format(args.get("format", "PNG"))
     denoise = args.get("denoise", "false").lower() == "true"
 
     scene = bpy.context.scene

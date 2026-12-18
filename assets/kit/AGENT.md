@@ -52,11 +52,18 @@ holy-render.exe --connect --start render --path "C:\project\scene.blend" --frame
 holy-render.exe render --engine ffmpeg --path "C:\video\input.mov" --out "C:\video\output.mp4" --json
 ```
 
-### 4. Universal Custom CLI Renderer (After Effects, Cinema 4D, Maya, HyperFrames, Python/Manim)
+### 4. HyperFrames HTML-to-Video & Universal Custom CLI Renderer
 ```powershell
-# Built-in presets: after-effects, cinema4d, maya, houdini, hyperframes, custom
+# HyperFrames project (automatically offloads full GPU + multi-core render to your powerful Host PC,
+# skips node_modules/, and injects Holy Render's portable FFmpeg into PATH automatically!):
+holy-render.exe render --engine custom --preset hyperframes --path "C:\proj\my-video" --out "C:\proj\renders" --local off --json
+
+# Universal custom CLI (built-in presets: hyperframes, after-effects, cinema4d, maya, houdini):
 holy-render.exe render --engine custom --path "C:\proj\render.py" --frames 1-60 --out "C:\proj\out" --cmd "python {input} --frame {frame} --out {output}" --json
 ```
+
+### Multi-Cluster Support (2+ Host PCs / Friends over LAN or Radmin VPN)
+Drop multiple `*.cluster.json` files next to `holy-render.exe` (or inside `.\clusters\`), OR pass `--config host1.cluster.json --config host2.cluster.json`. Holy Render unites ALL connected hosts and renders frames/tiles dynamically in parallel across every PC!
 
 ### 5. Engine Inspection & Auto-Provisioning (IMPORTANT FOR WEAK LAPTOPS!)
 **DO NOT run `engines install blender` or `engines install ffmpeg` on a weak client laptop unless the user explicitly asks to install them locally!**

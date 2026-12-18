@@ -547,8 +547,16 @@ pub fn decompress_bytes_zstd_limited(compressed: &[u8], max_raw_bytes: u64) -> R
     Ok(out)
 }
 
-/// Build a content-addressed manifest from either a single file or a directory tree.
-/// Returns `(manifest, hash_to_local_path_map, entry_rel_path)`.
+fn should_skip_manifest_rel(rel: &str) -> bool {
+    rel.starts_with(".git/")
+        || rel.starts_with("target/")
+        || rel.starts_with("node_modules/")
+        || rel.starts_with(".hyperframes/artifacts/")
+        || rel.starts_with(".hyperframes/cache/")
+        || rel.starts_with("renders/")
+        || rel.contains("/node_modules/")
+        || rel.contains("/.git/")
+}
 pub fn build_manifest_for_input(
     input_path: &Path,
     sync_dir: Option<&Path>,
@@ -580,10 +588,7 @@ pub fn build_manifest_for_input(
                 .strip_prefix(&dir_canon)?
                 .to_string_lossy()
                 .replace('\\', "/");
-            if rel.starts_with(".git/")
-                || rel.starts_with("target/")
-                || rel.starts_with("node_modules/")
-            {
+            if should_skip_manifest_rel(&rel) {
                 continue;
             }
             let (hash, size) = hash_file(p)?;
@@ -624,7 +629,7 @@ pub fn build_manifest_for_input(
                 .strip_prefix(&dir_canon)?
                 .to_string_lossy()
                 .replace('\\', "/");
-            if rel.starts_with(".git/") || rel.starts_with("target/") {
+            if should_skip_manifest_rel(&rel) {
                 continue;
             }
             let (hash, size) = hash_file(p)?;

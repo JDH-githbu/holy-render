@@ -38,6 +38,11 @@ holy-render.exe render --path "<path-to-file.blend>" --frames 1-120 --out "<outp
 holy-render.exe render --engine ffmpeg --path "<input-video>" --out "<output-video.mp4>" --json
 ```
 
+### HyperFrames HTML-to-Video Render
+```powershell
+holy-render.exe render --engine custom --preset hyperframes --path "<hyperframes-project-dir>" --out "<output-dir>" --local off --json
+```
+
 ### Universal Custom CLI Renderer
 ```powershell
 holy-render.exe render --engine custom --path "<input-file-or-dir>" --frames 1-100 --out "<output-dir>" --cmd "<command using {input}, {frame}, {start}, {end}, {output}, {output_dir}>" --json

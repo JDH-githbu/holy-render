@@ -109,6 +109,7 @@ pub struct DashboardHub {
     pub snapshot: RwLock<DashboardSnapshot>,
     active_jobs: RwLock<HashMap<String, DashboardActiveJob>>,
     latest_preview_png: RwLock<Option<Vec<u8>>>,
+    cached_kit: RwLock<Option<(String, bytes::Bytes)>>,
     logs: RwLock<VecDeque<LogEntry>>,
     tx: broadcast::Sender<String>,
     dashboard_token: String,
@@ -166,6 +167,7 @@ impl DashboardHub {
             snapshot: RwLock::new(snap),
             active_jobs: RwLock::new(HashMap::new()),
             latest_preview_png: RwLock::new(None),
+            cached_kit: RwLock::new(None),
             logs: RwLock::new(VecDeque::with_capacity(200)),
             tx,
             dashboard_token: generate_dashboard_token(),
@@ -474,19 +476,43 @@ async fn export_kit_handler(
     }
 
     let cluster = hub.cluster.read().await.clone();
+    let cache_key = serde_json::to_string(&cluster).unwrap_or_default();
+
+    // Serve cached ZIP archive in O(1) to prevent CPU/RAM spikes on repeated/concurrent downloads
+    if let Some((ref key, ref cached_bytes)) = *hub.cached_kit.read().await {
+        if *key == cache_key {
+            return (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/zip"),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        "attachment; filename=\"holy-render-agent-kit.zip\"",
+                    ),
+                ],
+                cached_bytes.clone(),
+            )
+                .into_response();
+        }
+    }
+
     match tokio::task::spawn_blocking(move || build_agent_kit_bytes(&cluster)).await {
-        Ok(Ok(bytes)) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "application/zip"),
-                (
-                    header::CONTENT_DISPOSITION,
-                    "attachment; filename=\"holy-render-agent-kit.zip\"",
-                ),
-            ],
-            bytes,
-        )
-            .into_response(),
+        Ok(Ok(raw_bytes)) => {
+            let shared = bytes::Bytes::from(raw_bytes);
+            *hub.cached_kit.write().await = Some((cache_key, shared.clone()));
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/zip"),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        "attachment; filename=\"holy-render-agent-kit.zip\"",
+                    ),
+                ],
+                shared,
+            )
+                .into_response()
+        }
         Ok(Err(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to build agent kit: {e}"),

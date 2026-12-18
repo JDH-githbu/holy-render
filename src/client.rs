@@ -21,11 +21,12 @@ use crate::discovery::{
 };
 use crate::engines::blender::{
     compute_sample_chunks, compute_tile_grid, finalize_merged_exr, merge_sample_exrs,
-    pack_blend_staged, probe_blend, stitch_tiles, BlendProbe,
+    normalize_blender_format, pack_blend_staged, probe_blend, stitch_tiles, BlendProbe,
 };
 use crate::engines::custom::preset_command_template;
 use crate::engines::ffmpeg::{
-    assemble_image_sequence, concat_segments, plan_video_segments, probe_video, VideoProbe,
+    assemble_image_sequence, concat_segments, plan_video_segments, probe_video,
+    sort_frame_paths_numerically, VideoProbe,
 };
 use crate::engines::provision::{detect_all_engines, ensure_engine, find_best_engine};
 use crate::engines::{
@@ -823,8 +824,22 @@ pub async fn run_distributed_render(
         }),
     );
 
-    // 2. Prepare project staging directory & BLAKE3 manifest
-    let stage_tmp = tempfile::tempdir()?;
+    // 2. Prepare project staging directory on the SAME volume as `out_dir` when possible
+    // so hardlinks work in O(1) without copying gigabytes across drives to C:\Temp!
+    let stage_parent = if is_video_file_path(&opts.out_dir) {
+        opts.out_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    } else {
+        opts.out_dir.clone()
+    };
+    let _ = fs::create_dir_all(&stage_parent);
+    let stage_tmp = tempfile::Builder::new()
+        .prefix(".holy-stage-")
+        .tempdir_in(&stage_parent)
+        .or_else(|_| tempfile::tempdir())?;
     let staging_workspace = stage_tmp.path().join("ws");
     let staging_outputs = stage_tmp.path().join("out");
     fs::create_dir_all(&staging_workspace)?;
@@ -847,7 +862,8 @@ pub async fn run_distributed_render(
     let effective_input = if engine_kind == EngineKind::Blender {
         if let Some(ref le) = local_engine {
             if let Ok(p) = probe_blend(Path::new(&le.executable), &opts.path).await {
-                required_engine_version = Some(p.blender_version.clone());
+                // Request host Blender >= the `.blend` file's saved `file_version` (not the laptop's older binary version!)
+                required_engine_version = Some(p.file_version.clone());
                 blend_probe = Some(p);
             }
             if opts.pack_assets {
@@ -974,6 +990,12 @@ pub async fn run_distributed_render(
     let mut ready_remotes: HashMap<String, Arc<RemoteHostSession>> = HashMap::new();
     let mut workers: Vec<WorkerDescriptor> = Vec::new();
 
+    let is_hyperframes_preset = opts
+        .custom_preset
+        .as_deref()
+        .map(|p| p.eq_ignore_ascii_case("hyperframes"))
+        .unwrap_or(false);
+
     if !remote_sessions.is_empty() {
         let mut eng_tasks = Vec::new();
         for sess in &remote_sessions {
@@ -983,6 +1005,10 @@ pub async fn run_distributed_render(
             let auto_p = opts.auto_provision;
             eng_tasks.push(tokio::spawn(async move {
                 let ok = if ek == EngineKind::Custom {
+                    if is_hyperframes_preset && auto_p {
+                        // HyperFrames relies on FFmpeg; best-effort auto-provision portable FFmpeg on host!
+                        let _ = s.ensure_engine("ffmpeg", None, true).await;
+                    }
                     true
                 } else {
                     s.ensure_engine(ek.as_str(), req_ver, auto_p).await.is_ok()
@@ -1128,16 +1154,22 @@ pub async fn run_distributed_render(
                 .map(|p| p.engine.eq_ignore_ascii_case("CYCLES"))
                 .unwrap_or(true);
             let denoise = blend_probe.as_ref().map(|p| p.use_denoising).unwrap_or(false);
-            let fmt = opts
-                .format
-                .clone()
-                .or_else(|| blend_probe.as_ref().map(|p| p.file_format.clone()))
-                .filter(|f| !matches!(f.to_uppercase().as_str(), "FFMPEG" | "AVI_JPEG" | "AVI_RAW"))
-                .unwrap_or_else(|| "PNG".to_string());
-            let ext = match fmt.to_uppercase().as_str() {
-                "JPEG" | "JPG" => "jpg",
-                "OPEN_EXR" => "exr",
+            let fmt = normalize_blender_format(
+                &opts
+                    .format
+                    .clone()
+                    .or_else(|| blend_probe.as_ref().map(|p| p.file_format.clone()))
+                    .filter(|f| {
+                        !matches!(f.to_uppercase().as_str(), "FFMPEG" | "AVI_JPEG" | "AVI_RAW")
+                    })
+                    .unwrap_or_else(|| "PNG".to_string()),
+            );
+            let ext = match fmt.as_str() {
+                "JPEG" => "jpg",
+                "OPEN_EXR" | "OPEN_EXR_MULTILAYER" => "exr",
                 "TIFF" => "tif",
+                "BMP" => "bmp",
+                "WEBP" => "webp",
                 _ => "png",
             };
 
@@ -1185,7 +1217,7 @@ pub async fn run_distributed_render(
                             full_width: eff_w,
                             full_height: eff_h,
                             tiles,
-                            out_name: format!("frame_{:04}.png", frame),
+                            out_name: format!("frame_{:04}.{ext}", frame),
                         },
                     )
                 }
@@ -1332,7 +1364,7 @@ pub async fn run_distributed_render(
             let ext = opts
                 .format
                 .as_deref()
-                .unwrap_or("out")
+                .unwrap_or(if is_hyperframes_preset { "mp4" } else { "out" })
                 .trim_start_matches('.')
                 .to_lowercase();
 
@@ -1491,7 +1523,7 @@ pub async fn run_distributed_render(
                     output_files.push(dst);
                 }
             }
-            output_files.sort();
+            sort_frame_paths_numerically(&mut output_files);
             if let Some(ref vid_path) = opts.to_video {
                 let ff = find_best_engine("ffmpeg", None)
                     .map(|e| PathBuf::from(e.executable))
@@ -1508,7 +1540,15 @@ pub async fn run_distributed_render(
                     .fps
                     .or_else(|| blend_probe.as_ref().map(|p| p.fps))
                     .unwrap_or(24);
-                assemble_image_sequence(&ff, &output_files, fps, vid_path).await?;
+                assemble_image_sequence(
+                    &ff,
+                    &output_files,
+                    fps,
+                    &opts.ffmpeg_codec,
+                    opts.crf,
+                    vid_path,
+                )
+                .await?;
                 video_output = Some(vid_path.clone());
             }
         }

@@ -224,16 +224,112 @@ pub fn inspect_targets(roots: &EnvRoots) -> Vec<AgentTargetStatus> {
         .collect()
 }
 
+/// Strip JSONC single-line `//`, multi-line `/* ... */` comments, and trailing commas
+/// outside string literals so VS Code / Cursor / Cline JSONC configs parse seamlessly.
+pub fn strip_jsonc(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut no_comments = String::with_capacity(raw.len());
+    let mut i = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if in_str {
+            no_comments.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            no_comments.push(ch);
+            i += 1;
+        } else if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            // Preserve UTF-8 characters properly
+            let ch_utf = raw[i..].chars().next().unwrap();
+            no_comments.push(ch_utf);
+            i += ch_utf.len_utf8();
+        }
+    }
+
+    // Second pass: remove trailing commas before `}` or `]` outside strings
+    let chars: Vec<char> = no_comments.chars().collect();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut j = 0;
+    in_str = false;
+    escaped = false;
+    while j < chars.len() {
+        let c = chars[j];
+        if in_str {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            j += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            out.push(c);
+            j += 1;
+            continue;
+        }
+        if c == ',' {
+            let mut k = j + 1;
+            while k < chars.len() && chars[k].is_whitespace() {
+                k += 1;
+            }
+            if k < chars.len() && (chars[k] == '}' || chars[k] == ']') {
+                j += 1;
+                continue;
+            }
+        }
+        out.push(c);
+        j += 1;
+    }
+    out
+}
+
+pub fn parse_json_or_jsonc(raw: &str) -> Result<serde_json::Value> {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+        return Ok(v);
+    }
+    let cleaned = strip_jsonc(raw);
+    Ok(serde_json::from_str(&cleaned)?)
+}
+
 pub fn is_mcp_installed(config_path: &Path, format: ConfigFormat) -> bool {
     let Ok(text) = fs::read_to_string(config_path) else {
         return false;
     };
     match format {
-        ConfigFormat::JsonMcpServers => serde_json::from_str::<serde_json::Value>(&text)
+        ConfigFormat::JsonMcpServers => parse_json_or_jsonc(&text)
             .ok()
             .and_then(|v| v.get("mcpServers")?.get(MCP_SERVER_NAME).cloned())
             .is_some(),
-        ConfigFormat::JsonVsCodeServers => serde_json::from_str::<serde_json::Value>(&text)
+        ConfigFormat::JsonVsCodeServers => parse_json_or_jsonc(&text)
             .ok()
             .and_then(|v| v.get("servers")?.get(MCP_SERVER_NAME).cloned())
             .is_some(),
@@ -365,9 +461,9 @@ pub fn install_mcp_json(
         if raw.trim().is_empty() {
             serde_json::json!({})
         } else {
-            serde_json::from_str(&raw).with_context(|| {
+            parse_json_or_jsonc(&raw).with_context(|| {
                 format!(
-                    "Existing MCP config {} is not valid JSON; refusing to overwrite",
+                    "Existing MCP config {} is not valid JSON/JSONC; refusing to overwrite",
                     config_path.display()
                 )
             })?
@@ -413,9 +509,9 @@ pub fn uninstall_mcp_json(config_path: &Path, top_key: &str) -> Result<bool> {
     if raw.trim().is_empty() {
         return Ok(false);
     }
-    let mut root: serde_json::Value = serde_json::from_str(&raw).with_context(|| {
+    let mut root: serde_json::Value = parse_json_or_jsonc(&raw).with_context(|| {
         format!(
-            "Cannot parse {} as JSON during uninstall",
+            "Cannot parse {} as JSON/JSONC during uninstall",
             config_path.display()
         )
     })?;

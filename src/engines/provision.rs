@@ -389,7 +389,12 @@ fn find_matching_existing(
 ) -> Option<EngineInstall> {
     let existing = find_best_engine(kind_l, desired_version)?;
     let matches_desired = match (kind_l, desired_version) {
-        ("blender", Some(dv)) => major_minor(&existing.version) == major_minor(dv),
+        // An installed Blender that is equal OR newer than the `.blend` file_version can open it cleanly;
+        // never force a 4.3 Host to downgrade/download an older 3.6!
+        ("blender", Some(dv)) => {
+            major_minor(&existing.version) == major_minor(dv)
+                || version_tuple(&existing.version) >= version_tuple(dv)
+        }
         _ => true,
     };
     if matches_desired || !allow_download {

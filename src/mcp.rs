@@ -1,8 +1,10 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::Result;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
 
 use crate::client::{run_distributed_render, verify_cluster_connection, RenderOptions};
 use crate::engines::provision::{detect_all_engines, ensure_engine};
@@ -12,10 +14,24 @@ const SERVER_NAME: &str = "holy-render";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Run the built-in Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
+/// Handles incoming requests concurrently via `tokio::spawn` so long-running render calls
+/// never block `ping`, `holy_status`, or `tools/list`!
 pub async fn run_mcp_stdio_server(config_paths: Vec<PathBuf>) -> Result<()> {
     let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
+    let cfg_shared = Arc::new(config_paths);
+
+    let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<Value>();
+    let writer_task = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(val) = resp_rx.recv().await {
+            if write_json_line(&mut stdout, &val).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut inflight = Vec::new();
 
     while let Ok(Some(line)) = lines.next_line().await {
         let trimmed = line.trim();
@@ -30,15 +46,26 @@ pub async fn run_mcp_stdio_server(config_paths: Vec<PathBuf>) -> Result<()> {
                     "id": Value::Null,
                     "error": { "code": -32700, "message": format!("Parse error: {e}") }
                 });
-                write_json_line(&mut stdout, &err).await?;
+                let _ = resp_tx.send(err);
                 continue;
             }
         };
 
-        if let Some(resp) = handle_mcp_request(req, &config_paths).await {
-            write_json_line(&mut stdout, &resp).await?;
-        }
+        let tx_c = resp_tx.clone();
+        let cfg_c = Arc::clone(&cfg_shared);
+        inflight.push(tokio::spawn(async move {
+            if let Some(resp) = handle_mcp_request(req, &cfg_c).await {
+                let _ = tx_c.send(resp);
+            }
+        }));
     }
+
+    // Wait for all in-flight requests to finish before closing stdout cleanly on stdin EOF
+    for h in inflight {
+        let _ = h.await;
+    }
+    drop(resp_tx);
+    let _ = writer_task.await;
     Ok(())
 }
 
@@ -55,13 +82,11 @@ pub async fn handle_mcp_request(req: Value, config_paths: &[PathBuf]) -> Option<
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    // Notifications (no id) get no JSON-RPC response
-    let is_notification = id.is_none() || method.starts_with("notifications/");
-    if is_notification && method.starts_with("notifications/") {
+    // JSON-RPC 2.0 specification: ANY message without an "id" member is a Notification
+    // and MUST NOT receive a response!
+    let Some(id_val) = id else {
         return None;
-    }
-
-    let id_val = id.unwrap_or(Value::Null);
+    };
 
     match method {
         "initialize" => {

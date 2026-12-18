@@ -159,6 +159,7 @@ async fn real_tcp_handshake_rejects_wrong_token_and_wrong_cluster_id() {
         auto_provision_engines: false,
         allow_custom_commands: true,
         dashboard_bind_lan: false,
+        max_concurrent_tasks: 1,
     };
 
     let running = start_host_daemon(HostRuntimeOptions {

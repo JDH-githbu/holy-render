@@ -184,6 +184,22 @@ fn blender_tile_grid_and_stitching_are_pixel_exact() {
         }
     }
     assert_eq!(diff_pixels, 0, "Stitched image must match reference with 0 pixel differences");
+
+    // Also verify stitching directly to JPEG (RGBA8 -> RGB8) and 1px-short border tile edge clamping (no black gap!)
+    let stitched_jpg = tmp.path().join("stitched.jpg");
+    stitch_tiles(width, height, &tile_files, &stitched_jpg)
+        .expect("stitch_tiles to .jpg must convert RGBA8->RGB8 cleanly");
+    assert_eq!(image::open(&stitched_jpg).unwrap().to_rgb8().dimensions(), (width, height));
+
+    let short_tile_path = tmp.path().join("short_tile.png");
+    let short_img = RgbaImage::from_pixel(15, 15, Rgba([200, 150, 100, 255]));
+    short_img.save(&short_tile_path).unwrap();
+    let one_spec = compute_tile_grid(16, 16, 1, 1).remove(0);
+    let clamped_out = tmp.path().join("clamped.png");
+    stitch_tiles(16, 16, &[(one_spec, short_tile_path)], &clamped_out).unwrap();
+    let clamped = image::open(&clamped_out).unwrap().to_rgba8();
+    // Bottom-right 16th pixel must be edge-clamped to [200, 150, 100, 255], NOT transparent black [0,0,0,0]!
+    assert_eq!(*clamped.get_pixel(15, 15), Rgba([200, 150, 100, 255]));
 }
 
 #[test]
@@ -330,7 +346,7 @@ fn ffmpeg_segment_planning_and_custom_presets_work_accurately() {
     let short_segs = plan_video_segments(5.0, 8);
     assert_eq!(short_segs.len(), 1);
 
-    for preset in ["after-effects", "cinema4d", "maya", "houdini", "hyperframes"] {
+    for preset in ["after-effects", "cinema4d", "maya", "houdini"] {
         let tmpl = preset_command_template(preset).expect("known preset must resolve");
         let rendered = render_command_template(
             tmpl,
@@ -344,6 +360,59 @@ fn ffmpeg_segment_planning_and_custom_presets_work_accurately() {
         assert!(rendered.contains("10"));
         assert!(rendered.contains("20"));
     }
+
+    // HyperFrames preset uses REAL `npx --yes hyperframes render ... --gpu --output` (never fake --start/--end/--out!)
+    let hf_tmpl = preset_command_template("hyperframes").unwrap();
+    assert!(hf_tmpl.contains("hyperframes render"));
+    assert!(hf_tmpl.contains("--output"));
+    assert!(!hf_tmpl.contains("--start"));
+    assert!(!hf_tmpl.contains("--out "));
+
+    // Blender format normalization & IPv6 address normalization & numeric frame sorting
+    use holy_render::discovery::normalize_host_addr;
+    use holy_render::engines::blender::normalize_blender_format;
+    use holy_render::engines::ffmpeg::sort_frame_paths_numerically;
+
+    assert_eq!(normalize_blender_format("jpg"), "JPEG");
+    assert_eq!(normalize_blender_format("tif"), "TIFF");
+    assert_eq!(normalize_blender_format("exr"), "OPEN_EXR");
+    assert_eq!(normalize_blender_format("png"), "PNG");
+
+    assert_eq!(normalize_host_addr("::1", 47920), "[::1]:47920");
+    assert_eq!(normalize_host_addr("[::1]:47920", 47920), "[::1]:47920");
+    assert_eq!(normalize_host_addr("192.168.1.5", 47920), "192.168.1.5:47920");
+    assert_eq!(normalize_host_addr("my-pc", 47920), "my-pc:47920");
+
+    let mut frame_paths = vec![
+        PathBuf::from("frame_10000.png"),
+        PathBuf::from("frame_2.png"),
+        PathBuf::from("frame_9999.png"),
+        PathBuf::from("frame_10.png"),
+    ];
+    sort_frame_paths_numerically(&mut frame_paths);
+    assert_eq!(
+        frame_paths,
+        vec![
+            PathBuf::from("frame_2.png"),
+            PathBuf::from("frame_10.png"),
+            PathBuf::from("frame_9999.png"),
+            PathBuf::from("frame_10000.png"),
+        ]
+    );
+
+    // Directory manifest for HyperFrames project MUST skip node_modules, .hyperframes/artifacts, renders/
+    let hf_tmp = tempfile::tempdir().unwrap();
+    fs::write(hf_tmp.path().join("index.html"), "<html>video</html>").unwrap();
+    fs::create_dir_all(hf_tmp.path().join("node_modules/pkg")).unwrap();
+    fs::write(hf_tmp.path().join("node_modules/pkg/big.js"), "skip me").unwrap();
+    fs::create_dir_all(hf_tmp.path().join(".hyperframes/artifacts")).unwrap();
+    fs::write(hf_tmp.path().join(".hyperframes/artifacts/snap.png"), "skip").unwrap();
+    fs::create_dir_all(hf_tmp.path().join("renders")).unwrap();
+    fs::write(hf_tmp.path().join("renders/old.mp4"), "skip").unwrap();
+
+    let (hf_manifest, _, _) = build_manifest_for_input(hf_tmp.path(), None).unwrap();
+    assert_eq!(hf_manifest.len(), 1);
+    assert_eq!(hf_manifest[0].rel_path, "index.html");
 
     use holy_render::config::strip_verbatim_prefix;
     assert_eq!(

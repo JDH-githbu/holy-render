@@ -166,7 +166,7 @@ async fn mcp_jsonrpc_protocol_initialize_list_and_call() {
     assert_eq!(init["result"]["serverInfo"]["name"], "holy-render");
     assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
 
-    // Notification returns None
+    // Notification returns None (both `notifications/*` AND any id-less JSON-RPC 2.0 notification!)
     let notif = handle_mcp_request(
         json!({
             "jsonrpc": "2.0",
@@ -176,6 +176,19 @@ async fn mcp_jsonrpc_protocol_initialize_list_and_call() {
     )
     .await;
     assert!(notif.is_none());
+
+    let custom_notif = handle_mcp_request(
+        json!({
+            "jsonrpc": "2.0",
+            "method": "custom/event"
+        }),
+        &[],
+    )
+    .await;
+    assert!(
+        custom_notif.is_none(),
+        "JSON-RPC 2.0 requires NO response for ANY notification without an id field"
+    );
 
     let list = handle_mcp_request(
         json!({
@@ -237,4 +250,37 @@ async fn mcp_jsonrpc_protocol_initialize_list_and_call() {
     .await
     .unwrap();
     assert_eq!(unknown["error"]["code"], -32601);
+}
+
+#[test]
+fn agent_setup_parses_vscode_jsonc_with_comments_urls_and_trailing_commas() {
+    use holy_render::agent_setup::{install_mcp_json, uninstall_mcp_json};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("mcp.json");
+    let exe = tmp.path().join("holy-render.exe");
+    fs::write(&exe, b"exe").unwrap();
+
+    // Real-world VS Code JSONC with line comments, block comments, // inside URL strings, and trailing commas
+    let jsonc = r#"{
+        // User VS Code MCP servers
+        "servers": {
+            /* Existing remote server */
+            "docs": {
+                "type": "http",
+                "url": "https://example.com//api/mcp", // inline comment
+            },
+        },
+    }"#;
+    fs::write(&cfg, jsonc).unwrap();
+
+    install_mcp_json(&cfg, "servers", true, &exe).expect("JSONC install must succeed");
+    let parsed: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(parsed["servers"]["docs"]["url"], "https://example.com//api/mcp");
+    assert_eq!(parsed["servers"]["holy-render"]["type"], "stdio");
+
+    assert!(uninstall_mcp_json(&cfg, "servers").unwrap());
+    let after: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert!(after["servers"].get("holy-render").is_none());
+    assert_eq!(after["servers"]["docs"]["url"], "https://example.com//api/mcp");
 }

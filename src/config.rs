@@ -49,6 +49,13 @@ pub struct HostConfig {
     /// Bind Dashboard HTTP server to 0.0.0.0 instead of 127.0.0.1 (localhost-only by default for safety).
     #[serde(default)]
     pub dashboard_bind_lan: bool,
+    /// Maximum concurrent render tasks allowed on this Host PC (default 1 to prevent GPU VRAM OOM when multiple clients connect).
+    #[serde(default = "default_max_concurrent_tasks")]
+    pub max_concurrent_tasks: usize,
+}
+
+fn default_max_concurrent_tasks() -> usize {
+    1
 }
 
 fn default_tcp_port() -> u16 {
@@ -307,14 +314,9 @@ impl ClusterConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create directory {}", parent.display()))?;
-        }
         let body = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, body)
-            .with_context(|| format!("Failed to write cluster config {}", path.display()))?;
-        Ok(())
+        atomic_write_string(path, &body)
+            .with_context(|| format!("Failed to write cluster config {}", path.display()))
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
@@ -521,6 +523,7 @@ impl HostConfig {
                 auto_provision_engines: true,
                 allow_custom_commands: true,
                 dashboard_bind_lan: false,
+                max_concurrent_tasks: default_max_concurrent_tasks(),
             }
         } else if path.is_file() {
             let mut loaded = Self::load_from(&path)?;
@@ -546,6 +549,7 @@ impl HostConfig {
                 auto_provision_engines: true,
                 allow_custom_commands: true,
                 dashboard_bind_lan: false,
+                max_concurrent_tasks: default_max_concurrent_tasks(),
             }
         };
 
@@ -564,10 +568,27 @@ impl HostConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
+        let body = serde_json::to_string_pretty(self)?;
+        atomic_write_string(path, &body)
+    }
+}
+
+/// Write file atomically via temp sibling + rename so concurrent CLI & MCP reads never see half-written JSON.
+pub fn atomic_write_string(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
-        Ok(())
     }
+    let tmp = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
+    std::fs::write(&tmp, content)?;
+    if std::fs::rename(&tmp, path).is_err() {
+        // Windows rename fails if destination exists on older APIs or concurrent open; remove+rename fallback
+        let _ = std::fs::remove_file(path);
+        if std::fs::rename(&tmp, path).is_err() {
+            std::fs::copy(&tmp, path)?;
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    Ok(())
 }

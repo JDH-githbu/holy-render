@@ -35,6 +35,7 @@ async fn e2e_collaborative_render_and_cas_dedup_over_real_encrypted_tcp() {
         auto_provision_engines: false,
         allow_custom_commands: true,
         dashboard_bind_lan: false,
+        max_concurrent_tasks: 1,
     };
 
     let running = start_host_daemon(HostRuntimeOptions {
@@ -271,6 +272,7 @@ async fn e2e_udp_lan_discovery_finds_host_with_zero_ip_hints() {
         auto_provision_engines: false,
         allow_custom_commands: true,
         dashboard_bind_lan: false,
+        max_concurrent_tasks: 1,
     };
 
     let running = start_host_daemon(HostRuntimeOptions {
@@ -331,6 +333,7 @@ async fn e2e_multi_host_n_to_n_cluster_collaborative_render() {
             auto_provision_engines: false,
             allow_custom_commands: true,
             dashboard_bind_lan: false,
+            max_concurrent_tasks: 1,
         },
         cas_root: Some(tmp.path().join("cas_a")),
         work_root: Some(tmp.path().join("work_a")),
@@ -349,6 +352,7 @@ async fn e2e_multi_host_n_to_n_cluster_collaborative_render() {
             auto_provision_engines: false,
             allow_custom_commands: true,
             dashboard_bind_lan: false,
+            max_concurrent_tasks: 1,
         },
         cas_root: Some(tmp.path().join("cas_b")),
         work_root: Some(tmp.path().join("work_b")),
@@ -439,6 +443,7 @@ async fn e2e_real_binary_zip_kit_zero_config_connect_legacy_cli_and_mcp_stdio() 
         auto_provision_engines: false,
         allow_custom_commands: true,
         dashboard_bind_lan: false,
+        max_concurrent_tasks: 1,
     };
 
     let running = start_host_daemon(HostRuntimeOptions {
@@ -615,6 +620,7 @@ async fn e2e_large_multichunk_artifact_streaming_and_custom_policy_guard() {
             auto_provision_engines: false,
             allow_custom_commands: true,
             dashboard_bind_lan: false,
+            max_concurrent_tasks: 1,
         },
         cas_root: Some(tmp.path().join("cas_ok")),
         work_root: Some(tmp.path().join("work_ok")),
@@ -698,6 +704,7 @@ async fn e2e_large_multichunk_artifact_streaming_and_custom_policy_guard() {
             auto_provision_engines: false,
             allow_custom_commands: false,
             dashboard_bind_lan: false,
+            max_concurrent_tasks: 1,
         },
         cas_root: Some(tmp.path().join("cas_strict")),
         work_root: Some(tmp.path().join("work_strict")),
@@ -781,6 +788,7 @@ async fn e2e_fast_discovery_ignores_dead_blackhole_hints_and_host_config_keeps_p
             auto_provision_engines: false,
             allow_custom_commands: true,
             dashboard_bind_lan: false,
+            max_concurrent_tasks: 1,
         },
         cas_root: Some(tmp.path().join("cas")),
         work_root: Some(tmp.path().join("work")),
@@ -959,6 +967,7 @@ async fn e2e_two_independent_clusters_render_collaboratively_in_parallel() {
             auto_provision_engines: false,
             allow_custom_commands: true,
             dashboard_bind_lan: false,
+            max_concurrent_tasks: 1,
         },
         cas_root: Some(tmp.path().join("cas_ca")),
         work_root: Some(tmp.path().join("work_ca")),
@@ -976,6 +985,7 @@ async fn e2e_two_independent_clusters_render_collaboratively_in_parallel() {
             auto_provision_engines: false,
             allow_custom_commands: true,
             dashboard_bind_lan: false,
+            max_concurrent_tasks: 1,
         },
         cas_root: Some(tmp.path().join("cas_cb")),
         work_root: Some(tmp.path().join("work_cb")),
@@ -1047,4 +1057,103 @@ async fn e2e_two_independent_clusters_render_collaboratively_in_parallel() {
 
     host_a.shutdown();
     host_b.shutdown();
+}
+
+#[tokio::test]
+async fn e2e_two_concurrent_clients_same_host_semaphore_no_dir_collision_and_orphan_cleanup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cas_root = tmp.path().join("cas");
+    let work_root = tmp.path().join("work");
+
+    // Pre-seed stale orphan task directory & partial blob file simulating a prior SIGKILL crash
+    let orphan_task_dir = work_root.join("task-crashed-old-1");
+    fs::create_dir_all(&orphan_task_dir).unwrap();
+    fs::write(orphan_task_dir.join("leftover.txt"), "stale").unwrap();
+    let orphan_part = cas_root.join("ab").join("dead.part-999");
+    fs::create_dir_all(orphan_part.parent().unwrap()).unwrap();
+    fs::write(&orphan_part, "partial").unwrap();
+
+    let mut cluster = ClusterConfig::new_random(0, 0);
+    cluster.host_hints.clear();
+
+    let running = start_host_daemon(HostRuntimeOptions {
+        config: HostConfig {
+            cluster,
+            dashboard_port: 0,
+            cas_limit_gb: 1,
+            auto_provision_engines: false,
+            allow_custom_commands: true,
+            dashboard_bind_lan: false,
+            max_concurrent_tasks: 1, // enforce strict 1-at-a-time VRAM guard!
+        },
+        cas_root: Some(cas_root),
+        work_root: Some(work_root),
+        enable_discovery: false,
+        enable_dashboard: false,
+    })
+    .await
+    .unwrap();
+
+    // Verify startup orphan sweep cleaned up both leftovers!
+    assert!(!orphan_task_dir.exists(), "orphan task-* dir must be cleaned on startup");
+    assert!(!orphan_part.exists(), "orphan .part-* blob must be cleaned on startup");
+
+    let mut cfg = running.config.cluster.clone();
+    cfg.host_hints = vec![format!("127.0.0.1:{}", running.tcp_addr.port())];
+    let cfg_path = tmp.path().join("shared.cluster.json");
+    cfg.save_to(&cfg_path).unwrap();
+
+    let in1 = tmp.path().join("client1.txt");
+    let in2 = tmp.path().join("client2.txt");
+    fs::write(&in1, "CLIENT-ONE-ALPHA").unwrap();
+    fs::write(&in2, "CLIENT-TWO-BETA").unwrap();
+
+    let out1 = tmp.path().join("out_c1");
+    let out2 = tmp.path().join("out_c2");
+
+    let make_opts = |path: PathBuf, out_dir: PathBuf| RenderOptions {
+        path,
+        sync_dir: None,
+        out_dir,
+        engine: Some("custom".into()),
+        frames: Some("1-3".into()),
+        split_mode: SplitMode::Frames,
+        local_mode: LocalMode::Off, // force BOTH clients strictly onto the SAME Host simultaneously!
+        samples: None,
+        device: "auto".into(),
+        format: Some("txt".into()),
+        res_x: None,
+        res_y: None,
+        to_video: None,
+        fps: None,
+        ffmpeg_codec: "auto".into(),
+        crf: 20,
+        custom_cmd: Some(custom_render_cmd()),
+        custom_preset: None,
+        auto_provision: false,
+        pack_assets: false,
+        require_remote: true,
+        timeout_secs: 4,
+        explicit_hosts: Vec::new(),
+        ndjson_progress: false,
+    };
+
+    let (r1, r2) = tokio::join!(
+        run_distributed_render(std::slice::from_ref(&cfg_path), make_opts(in1, out1.clone())),
+        run_distributed_render(std::slice::from_ref(&cfg_path), make_opts(in2, out2.clone())),
+    );
+
+    let s1 = r1.expect("concurrent client 1 must succeed without dir collision");
+    let s2 = r2.expect("concurrent client 2 must succeed without dir collision");
+    assert_eq!(s1.total_tasks, 3);
+    assert_eq!(s2.total_tasks, 3);
+
+    for f in 1..=3 {
+        let c1 = fs::read_to_string(out1.join(format!("frame_{f:04}.txt"))).unwrap();
+        let c2 = fs::read_to_string(out2.join(format!("frame_{f:04}.txt"))).unwrap();
+        assert!(c1.contains(&format!("FRAME={f}|DATA=CLIENT-ONE-ALPHA")));
+        assert!(c2.contains(&format!("FRAME={f}|DATA=CLIENT-TWO-BETA")));
+    }
+
+    running.shutdown();
 }

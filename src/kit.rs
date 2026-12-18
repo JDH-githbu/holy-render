@@ -38,6 +38,18 @@ cd /d \"%~dp0\"\r\n\
 \"%~dp0holy-render.exe\" host\r\n\
 pause\r\n";
 
+const SETUP_AI_AGENT_SH: &str = "#!/usr/bin/env sh\n\
+DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\n\
+exec \"$DIR/holy-render\" agent-setup --interactive\n";
+
+const CHECK_CONNECTION_SH: &str = "#!/usr/bin/env sh\n\
+DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\n\
+exec \"$DIR/holy-render\" connect --verify\n";
+
+const START_HOST_SH: &str = "#!/usr/bin/env sh\n\
+DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\n\
+exec \"$DIR/holy-render\" host\n";
+
 /// Build the complete self-contained `holy-render-agent-kit.zip` in memory.
 /// Uses the currently running `holy-render` binary plus baked `holy-render.cluster.json`,
 /// AI agent instructions (`AGENT.md`, `AGENTS.md`, `CLAUDE.md`, `SKILL.md`),
@@ -60,12 +72,13 @@ pub fn build_agent_kit_bytes_with_exe(cluster: &ClusterConfig, exe_path: &Path) 
     {
         let mut zip = ZipWriter::new(&mut buf);
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let exec_opts = opts.unix_permissions(0o755);
 
-        // 1. Portable zero-dependency binary
-        zip.start_file(exe_name, opts)?;
+        // 1. Portable zero-dependency binary (with executable +x permission preserved for Unix/Linux!)
+        zip.start_file(exe_name, exec_opts)?;
         zip.write_all(&exe_bytes)?;
 
-        // 2. Baked zero-config pairing config (cluster_id, 256-bit auth_token, LAN host hints)
+        // 2. Baked zero-config pairing config (cluster_id, 256-bit auth_token, LAN/VPN host hints)
         let cluster_json = serde_json::to_string_pretty(cluster)? + "\n";
         zip.start_file(CLUSTER_CONFIG_FILENAME, opts)?;
         zip.write_all(cluster_json.as_bytes())?;
@@ -90,15 +103,26 @@ pub fn build_agent_kit_bytes_with_exe(cluster: &ClusterConfig, exe_path: &Path) 
         zip.start_file("mcp-config.json", opts)?;
         zip.write_all(mcp_json.as_bytes())?;
 
-        // 5. Interactive Windows launchers (MCP setup/uninstall, connection check, host start)
-        zip.start_file("Setup-AI-Agent.bat", opts)?;
-        zip.write_all(SETUP_AI_AGENT_BAT.as_bytes())?;
+        // 5. Platform-appropriate interactive launchers
+        if cfg!(windows) {
+            zip.start_file("Setup-AI-Agent.bat", opts)?;
+            zip.write_all(SETUP_AI_AGENT_BAT.as_bytes())?;
 
-        zip.start_file("Check-Connection.bat", opts)?;
-        zip.write_all(CHECK_CONNECTION_BAT.as_bytes())?;
+            zip.start_file("Check-Connection.bat", opts)?;
+            zip.write_all(CHECK_CONNECTION_BAT.as_bytes())?;
 
-        zip.start_file("Start-Host.bat", opts)?;
-        zip.write_all(START_HOST_BAT.as_bytes())?;
+            zip.start_file("Start-Host.bat", opts)?;
+            zip.write_all(START_HOST_BAT.as_bytes())?;
+        } else {
+            zip.start_file("setup-ai-agent.sh", exec_opts)?;
+            zip.write_all(SETUP_AI_AGENT_SH.as_bytes())?;
+
+            zip.start_file("check-connection.sh", exec_opts)?;
+            zip.write_all(CHECK_CONNECTION_SH.as_bytes())?;
+
+            zip.start_file("start-host.sh", exec_opts)?;
+            zip.write_all(START_HOST_SH.as_bytes())?;
+        }
 
         // 6. Bilingual Quick Start README
         zip.start_file("README.md", opts)?;

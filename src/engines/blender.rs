@@ -16,6 +16,20 @@ use crate::protocol::{SampleChunkSpec, TaskPayload, TileSpec};
 
 pub const HOLY_BLENDER_RUNNER_PY: &str = include_str!("../../assets/blender/holy_blender_runner.py");
 
+/// Normalize human format aliases (`jpg`, `tif`, `exr`, `png`) to exact Blender `image_settings.file_format` enum values.
+pub fn normalize_blender_format(fmt: &str) -> String {
+    match fmt.trim().to_uppercase().as_str() {
+        "JPG" | "JPEG" => "JPEG".to_string(),
+        "TIF" | "TIFF" => "TIFF".to_string(),
+        "EXR" | "OPEN_EXR" => "OPEN_EXR".to_string(),
+        "OPEN_EXR_MULTILAYER" => "OPEN_EXR_MULTILAYER".to_string(),
+        "PNG" => "PNG".to_string(),
+        "BMP" => "BMP".to_string(),
+        "WEBP" => "WEBP".to_string(),
+        other => other.to_string(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlendProbe {
     pub blender_version: String,
@@ -178,7 +192,9 @@ pub fn compute_sample_chunks(total_samples: u32, desired_chunks: u32, base_seed:
         .collect()
 }
 
-/// Stitch rendered tile images back into a full-resolution lossless image at exact pixel coordinates.
+/// Stitch rendered tile images back into a full-resolution image at exact pixel coordinates.
+/// Handles 1px float-rounding border differences by edge-clamping instead of leaving black/transparent seams,
+/// and converts RGBA8 -> RGB8 automatically when saving to JPEG.
 pub fn stitch_tiles(
     full_width: u32,
     full_height: u32,
@@ -196,13 +212,17 @@ pub fn stitch_tiles(
             .to_rgba8();
 
         let (tw, th) = tile_img.dimensions();
-        // Copy exact overlapping region (safely clamping against 1px rounding differences from Blender border)
-        let copy_w = tw.min(full_width.saturating_sub(spec.px_x));
-        let copy_h = th.min(full_height.saturating_sub(spec.px_y));
+        if tw == 0 || th == 0 {
+            continue;
+        }
+        let target_w = spec.px_w.min(full_width.saturating_sub(spec.px_x));
+        let target_h = spec.px_h.min(full_height.saturating_sub(spec.px_y));
 
-        for dy in 0..copy_h {
-            for dx in 0..copy_w {
-                let px = tile_img.get_pixel(dx, dy);
+        for dy in 0..target_h {
+            let sy = dy.min(th - 1);
+            for dx in 0..target_w {
+                let sx = dx.min(tw - 1);
+                let px = tile_img.get_pixel(sx, sy);
                 canvas.put_pixel(spec.px_x + dx, spec.px_y + dy, *px);
             }
         }
@@ -211,9 +231,21 @@ pub fn stitch_tiles(
     if let Some(parent) = output_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    canvas
-        .save(output_path)
-        .with_context(|| format!("Failed to save stitched image {}", output_path.display()))?;
+    let is_jpeg = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+        .unwrap_or(false);
+    if is_jpeg {
+        image::DynamicImage::ImageRgba8(canvas)
+            .to_rgb8()
+            .save(output_path)
+            .with_context(|| format!("Failed to save stitched JPEG {}", output_path.display()))?;
+    } else {
+        canvas
+            .save(output_path)
+            .with_context(|| format!("Failed to save stitched image {}", output_path.display()))?;
+    }
     Ok(())
 }
 
@@ -443,7 +475,7 @@ where
             ];
             if let Some(fmt) = format {
                 a.push("--format".to_string());
-                a.push(fmt.clone());
+                a.push(normalize_blender_format(fmt));
             }
             if let Some(s) = samples {
                 a.push("--samples".to_string());

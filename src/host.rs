@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock, Semaphore};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -65,6 +65,15 @@ pub async fn start_host_daemon(opts: HostRuntimeOptions) -> Result<RunningHost> 
     let cas_root = opts.cas_root.unwrap_or_else(cas_dir);
     let work_root = opts.work_root.unwrap_or_else(work_dir);
     std::fs::create_dir_all(&work_root)?;
+
+    // Sweep stale orphan task/probe dirs and incomplete .part-*/.tmp-* blobs left over from prior crashes/SIGKILL
+    {
+        let wr_clean = work_root.clone();
+        let cr_clean = cas_root.clone();
+        let _ = tokio::task::spawn_blocking(move || cleanup_orphans_on_startup(&wr_clean, &cr_clean))
+            .await;
+    }
+
     let cas_limit = config.cas_limit_gb.saturating_mul(1024 * 1024 * 1024);
     let cas = Arc::new(
         tokio::task::spawn_blocking(move || CasStore::new(cas_root, cas_limit)).await??,
@@ -158,6 +167,7 @@ pub async fn start_host_daemon(opts: HostRuntimeOptions) -> Result<RunningHost> 
     ))
     .await;
 
+    let max_conc = config.max_concurrent_tasks.max(1);
     let shared_ctx = Arc::new(HostSharedCtx {
         host_id: host_id.clone(),
         config: config.clone(),
@@ -167,6 +177,7 @@ pub async fn start_host_daemon(opts: HostRuntimeOptions) -> Result<RunningHost> 
         engines: engines_shared,
         hub: Arc::clone(&hub),
         active_tasks: Arc::new(AtomicUsize::new(0)),
+        task_semaphore: Arc::new(Semaphore::new(max_conc)),
     });
 
     let mut accept_sd = shutdown_rx.clone();
@@ -214,6 +225,34 @@ struct HostSharedCtx {
     engines: Arc<RwLock<Vec<EngineInstall>>>,
     hub: Arc<DashboardHub>,
     active_tasks: Arc<AtomicUsize>,
+    task_semaphore: Arc<Semaphore>,
+}
+
+fn cleanup_orphans_on_startup(work_root: &std::path::Path, cas_root: &std::path::Path) {
+    if let Ok(rd) = std::fs::read_dir(work_root) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("task-") || name.starts_with("probe-") {
+                let p = entry.path();
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(&p);
+                } else {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+    }
+    if cas_root.is_dir() {
+        for entry in walkdir::WalkDir::new(cas_root).into_iter().flatten() {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy();
+            if name.contains(".part-") || name.contains(".tmp-") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 /// RAII Windows anti-sleep guard: keeps the Host PC awake while >= 1 render task is running
@@ -703,9 +742,8 @@ async fn run_dispatched_task(
     ctx: Arc<HostSharedCtx>,
     out_tx: mpsc::Sender<WireMsg>,
     active_cancels: Arc<Mutex<HashMap<(String, u64), oneshot::Sender<()>>>>,
-    cancel_rx: oneshot::Receiver<()>,
+    mut cancel_rx: oneshot::Receiver<()>,
 ) {
-    let _awake_guard = RenderAwakeGuard::acquire(Arc::clone(&ctx.active_tasks));
     let t0 = Instant::now();
     let host_name = ctx.hw.read().await.hostname.clone();
 
@@ -739,6 +777,33 @@ async fn run_dispatched_task(
             return;
         }
     };
+
+    // Acquire Host concurrency permit (prevents two simultaneous clients from crashing GPU VRAM!).
+    // Respects immediate cancellation while waiting in queue.
+    let _task_permit = tokio::select! {
+        _ = &mut cancel_rx => {
+            active_cancels
+                .lock()
+                .await
+                .remove(&(dispatch.task_id.clone(), dispatch.attempt_id));
+            let _ = out_tx
+                .send(WireMsg::TaskFailed {
+                    job_id: safe_jid,
+                    task_id: safe_tid,
+                    attempt_id: dispatch.attempt_id,
+                    error: "Task cancelled while queued on host".into(),
+                })
+                .await;
+            return;
+        }
+        permit = ctx.task_semaphore.acquire() => {
+            match permit {
+                Ok(p) => p,
+                Err(_) => return,
+            }
+        }
+    };
+    let _awake_guard = RenderAwakeGuard::acquire(Arc::clone(&ctx.active_tasks));
 
     ctx.hub
         .record_task_state(
@@ -958,24 +1023,22 @@ async fn run_dispatched_task(
         }
         Err(e) => {
             let err_s = e.to_string();
-            let status = if err_s.to_lowercase().contains("cancel") {
-                "pending"
-            } else {
-                "failed"
-            };
-            ctx.hub
-                .record_task_state(
-                    &safe_jid,
-                    &dispatch.engine_kind,
-                    &dispatch.job_label,
-                    dispatch.total_tasks_in_job,
-                    &safe_tid,
-                    &dispatch.label,
-                    status,
-                    Some(host_name),
-                    Some("host".to_string()),
-                )
-                .await;
+            let is_cancel = err_s.to_lowercase().contains("cancel");
+            if !is_cancel {
+                ctx.hub
+                    .record_task_state(
+                        &safe_jid,
+                        &dispatch.engine_kind,
+                        &dispatch.job_label,
+                        dispatch.total_tasks_in_job,
+                        &safe_tid,
+                        &dispatch.label,
+                        "failed",
+                        Some(host_name),
+                        Some("host".to_string()),
+                    )
+                    .await;
+            }
             let _ = out_tx
                 .send(WireMsg::TaskFailed {
                     job_id: safe_jid,

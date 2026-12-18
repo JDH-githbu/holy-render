@@ -255,7 +255,11 @@ async fn run_ffmpeg_once(
         bail!("FFmpeg cancelled");
     }
     let mut cmd = Command::new(ffmpeg_exe);
-    cmd.arg("-y").arg("-hide_banner").arg("-loglevel").arg("error");
+    cmd.arg("-y")
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .args(["-fflags", "+genpts"]);
 
     if start_secs > 0.0 {
         cmd.arg("-ss").arg(format!("{start_secs:.6}"));
@@ -265,14 +269,23 @@ async fn run_ffmpeg_once(
         cmd.arg("-t").arg(format!("{duration_secs:.6}"));
     }
 
-    // Video only in segment; audio is muxed cleanly during final concat for zero audio click seams
-    cmd.arg("-an").arg("-c:v").arg(codec);
+    // Video only in segment; audio is muxed cleanly during final concat for zero audio click seams.
+    // `-avoid_negative_ts make_zero` aligns segment timestamps cleanly for lossless concat.
+    cmd.arg("-an")
+        .arg("-c:v")
+        .arg(codec)
+        .args(["-avoid_negative_ts", "make_zero"]);
     if codec.ends_with("_nvenc") {
         cmd.args(["-preset", "p5", "-rc", "vbr", "-cq", &crf.to_string()]);
+    } else if codec.contains("vp9") || codec.contains("vp8") {
+        cmd.args(["-b:v", "0", "-crf", &crf.to_string()]);
     } else {
         cmd.args(["-preset", "medium", "-crf", &crf.to_string()]);
     }
-    cmd.args(["-pix_fmt", "yuv420p"]);
+    // Only force 8-bit yuv420p for standard H.264; preserve 10-bit/HDR for HEVC/AV1/ProRes!
+    if codec == "libx264" || codec == "h264_nvenc" {
+        cmd.args(["-pix_fmt", "yuv420p"]);
+    }
     cmd.args(extra_args);
     cmd.arg(output)
         .stdout(Stdio::null())
@@ -348,9 +361,23 @@ pub async fn concat_segments(
         .arg(&list_file);
 
     if let Some(orig) = original_audio_source {
-        cmd.arg("-i")
-            .arg(orig)
-            .args(["-map", "0:v:0", "-map", "1:a?", "-c:v", "copy", "-c:a", "aac", "-shortest"]);
+        let is_webm = output_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("webm"))
+            .unwrap_or(false);
+        let audio_codec = if is_webm { "libopus" } else { "aac" };
+        cmd.arg("-i").arg(orig).args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a?",
+            "-c:v",
+            "copy",
+            "-c:a",
+            audio_codec,
+            "-shortest",
+        ]);
     } else {
         cmd.args(["-c", "copy"]);
     }
@@ -366,27 +393,53 @@ pub async fn concat_segments(
     Ok(())
 }
 
-/// Assemble a numbered image sequence (e.g. frame_0001.png, frame_0002.png, ...) into MP4.
+/// Sort rendered frame paths numerically by embedded frame index so `frame_10000.png`
+/// comes AFTER `frame_9999.png` (unlike lexicographical sort).
+pub fn sort_frame_paths_numerically(paths: &mut [PathBuf]) {
+    paths.sort_by(|a, b| {
+        let key = |p: &Path| -> (Option<i64>, String) {
+            let name = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let num = name
+                .rsplit(|c: char| !c.is_ascii_digit())
+                .find(|s| !s.is_empty())
+                .and_then(|s| s.parse::<i64>().ok());
+            (num, p.to_string_lossy().to_string())
+        };
+        key(a).cmp(&key(b))
+    });
+}
+
+/// Assemble a numbered image sequence (e.g. frame_0001.png, frame_0002.png, ...) into MP4/WebM/MOV.
+/// Honors `--codec`, `--crf`, auto-detects NVENC (with libx264 fallback), and uses modern `-fps_mode vfr`.
 pub async fn assemble_image_sequence(
     ffmpeg_exe: &Path,
     frame_files: &[PathBuf],
     fps: u32,
+    codec: &str,
+    crf: u8,
     output_video: &Path,
 ) -> Result<()> {
     if frame_files.is_empty() {
         bail!("Cannot assemble video from 0 frames");
     }
+    let mut ordered = frame_files.to_vec();
+    sort_frame_paths_numerically(&mut ordered);
+
     let tmp = tempfile::tempdir()?;
     let list_file = tmp.path().join("frames.txt");
     let frame_dur = 1.0 / (fps.max(1) as f64);
 
     let mut body = String::new();
-    for f in frame_files {
+    for f in &ordered {
         let canon = crate::config::clean_canonical_path(f);
         let escaped = canon.to_string_lossy().replace('\'', "'\\''");
         body.push_str(&format!("file '{}'\nduration {:.6}\n", escaped, frame_dur));
     }
-    if let Some(last) = frame_files.last() {
+    if let Some(last) = ordered.last() {
         let canon = crate::config::clean_canonical_path(last);
         let escaped = canon.to_string_lossy().replace('\'', "'\\''");
         body.push_str(&format!("file '{}'\n", escaped));
@@ -397,8 +450,27 @@ pub async fn assemble_image_sequence(
         std::fs::create_dir_all(parent)?;
     }
 
-    let out = Command::new(ffmpeg_exe)
-        .args([
+    let is_webm = output_video
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("webm"))
+        .unwrap_or(false);
+
+    let preferred_codec = if codec == "auto" {
+        if is_webm {
+            "libvpx-vp9"
+        } else if cached_has_nvidia_gpu() {
+            "h264_nvenc"
+        } else {
+            "libx264"
+        }
+    } else {
+        codec
+    };
+
+    let run_encode = |chosen: &str| {
+        let mut c = Command::new(ffmpeg_exe);
+        c.args([
             "-y",
             "-hide_banner",
             "-loglevel",
@@ -410,21 +482,32 @@ pub async fn assemble_image_sequence(
             "-i",
         ])
         .arg(&list_file)
-        .args([
-            "-vsync",
-            "vfr",
-            "-c:v",
-            "libx264",
-            "-crf",
-            "18",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-        ])
-        .arg(output_video)
-        .output()
-        .await?;
+        .args(["-fps_mode", "vfr", "-c:v", chosen]);
+        if chosen.ends_with("_nvenc") {
+            c.args(["-preset", "p5", "-rc", "vbr", "-cq", &crf.to_string()]);
+        } else if chosen.contains("vp9") {
+            c.args(["-b:v", "0", "-crf", &crf.to_string()]);
+        } else {
+            c.args(["-crf", &crf.to_string()]);
+        }
+        if chosen == "libx264" || chosen == "h264_nvenc" {
+            c.args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
+        }
+        c.arg(output_video);
+        c
+    };
+
+    let out = run_encode(preferred_codec).output().await?;
+    if !out.status.success() && preferred_codec.ends_with("_nvenc") {
+        let fallback = run_encode("libx264").output().await?;
+        if !fallback.status.success() {
+            bail!(
+                "FFmpeg image-sequence assembly failed: {}",
+                String::from_utf8_lossy(&fallback.stderr)
+            );
+        }
+        return Ok(());
+    }
 
     if !out.status.success() {
         bail!(

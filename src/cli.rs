@@ -84,6 +84,10 @@ pub struct HostArgs {
     #[arg(long)]
     pub no_custom_commands: bool,
 
+    /// Maximum concurrent render tasks allowed on this Host PC (default 1 to protect GPU VRAM from OOM)
+    #[arg(long)]
+    pub max_concurrency: Option<usize>,
+
     /// Join an existing cluster instead of creating a new one (pass another host's holy-render.cluster.json)
     #[arg(long)]
     pub join: Option<PathBuf>,
@@ -321,6 +325,7 @@ fn flag_takes_value(flag: &str) -> bool {
             | "--join"
             | "--export-kit"
             | "--host-config"
+            | "--max-concurrency"
             | "--target"
             | "--custom-json"
             | "--version"

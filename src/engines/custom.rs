@@ -5,6 +5,7 @@ use anyhow::{bail, Context, Result};
 use tokio::sync::oneshot;
 
 use crate::cas::{sanitize_filename, sanitize_relative_path};
+use crate::engines::provision::find_best_engine;
 use crate::engines::LocalTaskResult;
 use crate::protocol::TaskPayload;
 
@@ -22,10 +23,33 @@ pub fn preset_command_template(preset: &str) -> Option<&'static str> {
             Some(r#"hrender -e -f {start} {end} -o "{output}" "{input}""#)
         }
         "hyperframes" => {
-            Some(r#"npx hyperframes render "{input}" --start {start} --end {end} --out "{output}""#)
+            Some(r#"npx --yes hyperframes render "{input}" --gpu --quality looks --output "{output}""#)
         }
         _ => None,
     }
+}
+
+/// Build an augmented PATH that prepends directories of locally detected/portable FFmpeg & Blender
+/// so CLI renderers like HyperFrames or Python/Manim scripts automatically find managed tools!
+fn build_augmented_path() -> Option<std::ffi::OsString> {
+    let mut extra_dirs: Vec<PathBuf> = Vec::new();
+    for kind in ["ffmpeg", "blender"] {
+        if let Some(inst) = find_best_engine(kind, None) {
+            if let Some(parent) = Path::new(&inst.executable).parent() {
+                if parent.is_dir() && !extra_dirs.iter().any(|d| d == parent) {
+                    extra_dirs.push(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    if extra_dirs.is_empty() {
+        return None;
+    }
+    let mut all_paths = extra_dirs;
+    if let Some(existing) = std::env::var_os("PATH") {
+        all_paths.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(all_paths).ok()
 }
 
 /// Reject dangerous shell metacharacters in substituted file paths to prevent quote-escape injection.
@@ -129,6 +153,10 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+
+    if let Some(aug_path) = build_augmented_path() {
+        cmd.env("PATH", aug_path);
+    }
 
     for (k, v) in env_vars {
         cmd.env(k, v);
