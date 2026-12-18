@@ -77,6 +77,8 @@ pub struct LanInterface {
     pub netmask: Ipv4Addr,
     pub broadcast: Ipv4Addr,
     pub is_virtual: bool,
+    #[serde(default)]
+    pub is_vpn: bool,
     pub priority: u8,
 }
 
@@ -157,8 +159,60 @@ pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
+/// Classify a network interface into `(is_local_hypervisor_virtual, is_mesh_vpn, priority)`.
+/// Local hypervisors (WSL/Hyper-V/Docker/VMware/VirtualBox) are excluded from `host_hints`,
+/// while Mesh/LAN VPN overlays (Radmin VPN 26.x, Tailscale 100.64.x, ZeroTier, BridgeVPN, Hamachi, WireGuard)
+/// are INCLUDED right after physical LAN interfaces so rendering works seamlessly over VPNs!
+pub fn classify_ipv4_interface(name: &str, ip: Ipv4Addr) -> (bool, bool, u8) {
+    let oct = ip.octets();
+    let name_lower = name.to_lowercase();
+
+    let is_cgnat_tailscale = oct[0] == 100 && (64..=127).contains(&oct[1]);
+    let is_radmin_range = oct[0] == 26;
+    let is_hamachi_range = oct[0] == 25;
+
+    let is_vpn = name_lower.contains("radmin")
+        || name_lower.contains("tailscale")
+        || name_lower.contains("zerotier")
+        || name_lower.contains("bridgevpn")
+        || name_lower.contains("bridge vpn")
+        || name_lower.contains("hamachi")
+        || name_lower.contains("wireguard")
+        || name_lower.contains("wg0")
+        || name_lower.contains("wintun")
+        || is_cgnat_tailscale
+        || is_radmin_range
+        || is_hamachi_range;
+
+    let is_virtual = !is_vpn
+        && (name_lower.contains("vethernet")
+            || name_lower.contains("wsl")
+            || name_lower.contains("hyper-v")
+            || name_lower.contains("docker")
+            || name_lower.contains("vmware")
+            || name_lower.contains("virtualbox")
+            || name_lower.contains("vbox")
+            || name_lower.contains("bluetooth")
+            || name_lower.contains("loopback")
+            || name_lower.contains("br-")
+            || name_lower.starts_with("veth"));
+
+    let is_rfc1918 = oct[0] == 192 && oct[1] == 168
+        || oct[0] == 10
+        || (oct[0] == 172 && (16..=31).contains(&oct[1]));
+
+    let priority = match (is_virtual, is_vpn, is_rfc1918) {
+        (false, false, true) => 100, // Physical LAN Ethernet / Wi-Fi
+        (false, true, _) => 85,      // Mesh VPN (Radmin VPN / BridgeVPN / Tailscale / ZeroTier)
+        (false, false, false) => 75, // Other physical non-RFC1918
+        (true, _, true) => 30,       // Hyper-V / WSL / Docker local switch
+        (true, _, false) => 10,
+    };
+    (is_virtual, is_vpn, priority)
+}
+
 /// Enumerate active non-loopback IPv4 interfaces, filtering APIPA (169.254.x.x)
-/// and ranking physical LAN interfaces ahead of virtual adapters (WSL/Hyper-V/Docker).
+/// and ranking physical LAN & mesh-VPN interfaces ahead of local hypervisor adapters (WSL/Hyper-V/Docker).
 pub fn enumerate_lan_interfaces() -> Vec<LanInterface> {
     let Ok(addrs) = if_addrs::get_if_addrs() else {
         return Vec::new();
@@ -184,31 +238,7 @@ pub fn enumerate_lan_interfaces() -> Vec<LanInterface> {
         let mask_u32 = u32::from(netmask);
         let broadcast = Ipv4Addr::from((ip_u32 & mask_u32) | !mask_u32);
 
-        let name_lower = iface.name.to_lowercase();
-        let is_virtual = name_lower.contains("vethernet")
-            || name_lower.contains("wsl")
-            || name_lower.contains("hyper-v")
-            || name_lower.contains("docker")
-            || name_lower.contains("vmware")
-            || name_lower.contains("virtualbox")
-            || name_lower.contains("vbox")
-            || name_lower.contains("bluetooth")
-            || name_lower.contains("loopback")
-            || name_lower.contains("tailscale")
-            || name_lower.contains("zerotier")
-            || name_lower.contains("br-")
-            || name_lower.starts_with("veth");
-
-        let is_rfc1918 = oct[0] == 192 && oct[1] == 168
-            || oct[0] == 10
-            || (oct[0] == 172 && (16..=31).contains(&oct[1]));
-
-        let priority = match (is_virtual, is_rfc1918) {
-            (false, true) => 100,
-            (false, false) => 80,
-            (true, true) => 30,
-            (true, false) => 10,
-        };
+        let (is_virtual, is_vpn, priority) = classify_ipv4_interface(&iface.name, ip);
 
         out.push(LanInterface {
             name: iface.name,
@@ -216,6 +246,7 @@ pub fn enumerate_lan_interfaces() -> Vec<LanInterface> {
             netmask,
             broadcast,
             is_virtual,
+            is_vpn,
             priority,
         });
     }
@@ -343,6 +374,106 @@ impl ClusterConfig {
         )
     }
 
+    /// Load ONE or MORE cluster configs so a single client can unite multiple independent Host clusters
+    /// simultaneously (e.g. `--config pc1.cluster.json --config friend2.cluster.json`, or dropping multiple
+    /// `*.cluster.json` files next to `holy-render.exe` or inside `./clusters/`).
+    pub fn discover_all(explicit: &[PathBuf]) -> Result<Vec<(Self, PathBuf)>> {
+        let mut results: Vec<(Self, PathBuf)> = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
+
+        fn push_if_new(
+            results: &mut Vec<(ClusterConfig, PathBuf)>,
+            seen_ids: &mut std::collections::HashSet<String>,
+            cfg: ClusterConfig,
+            path: PathBuf,
+        ) {
+            if seen_ids.insert(cfg.cluster_id.clone()) {
+                results.push((cfg, path));
+            }
+        }
+
+        if !explicit.is_empty() {
+            for p in explicit {
+                let cfg = Self::load_from(p)?;
+                push_if_new(&mut results, &mut seen_ids, cfg, p.clone());
+            }
+            return Ok(results);
+        }
+
+        if let Ok(env_val) = std::env::var("HOLY_RENDER_CONFIG") {
+            let trimmed = env_val.trim();
+            if !trimmed.is_empty() {
+                for seg in std::env::split_paths(trimmed) {
+                    if !seg.as_os_str().is_empty() {
+                        let cfg = Self::load_from(&seg)?;
+                        push_if_new(&mut results, &mut seen_ids, cfg, seg);
+                    }
+                }
+                if !results.is_empty() {
+                    return Ok(results);
+                }
+            }
+        }
+
+        // Scan standard directories for ALL `*.cluster.json` files (supports 1 or N clusters effortlessly!)
+        let mut search_dirs = Vec::new();
+        if let Ok(cwd) = std::env::current_dir() {
+            search_dirs.push(cwd.clone());
+            search_dirs.push(cwd.join("clusters"));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                search_dirs.push(dir.to_path_buf());
+                search_dirs.push(dir.join("clusters"));
+            }
+        }
+        search_dirs.push(app_data_dir());
+        search_dirs.push(app_data_dir().join("clusters"));
+
+        for dir in search_dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut cluster_files: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| n.ends_with(".cluster.json"))
+                            .unwrap_or(false)
+                })
+                .collect();
+            cluster_files.sort();
+            for p in cluster_files {
+                if let Ok(cfg) = Self::load_from(&p) {
+                    push_if_new(&mut results, &mut seen_ids, cfg, p);
+                }
+            }
+        }
+
+        if results.is_empty() {
+            let host_path = host_config_path();
+            if host_path.is_file() {
+                let hc = HostConfig::load_from(&host_path)?;
+                push_if_new(&mut results, &mut seen_ids, hc.cluster, host_path);
+            }
+        }
+
+        if results.is_empty() {
+            anyhow::bail!(
+                "No *.cluster.json found next to holy-render.exe, in current directory, or in {}. \
+                 Run `holy-render.exe host` on your powerful PC and extract the generated holy-render-agent-kit.zip.",
+                app_data_dir().display()
+            );
+        }
+        Ok(results)
+    }
+
     /// Refresh host hints when a host responds from a new DHCP IP, persisting back if writable.
     pub fn record_discovered_hint(&mut self, addr: &str, source_path: &Path) {
         if !self.host_hints.iter().any(|h| h == addr) {
@@ -352,7 +483,7 @@ impl ClusterConfig {
             if source_path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n == CLUSTER_CONFIG_FILENAME)
+                .map(|n| n.ends_with(".cluster.json"))
                 .unwrap_or(false)
             {
                 let _ = self.save_to(source_path);

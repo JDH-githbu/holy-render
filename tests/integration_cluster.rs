@@ -60,7 +60,7 @@ async fn e2e_collaborative_render_and_cas_dedup_over_real_encrypted_tcp() {
 
     let out_dir_1 = tmp.path().join("out_run1");
     let summary1 = run_distributed_render(
-        Some(&client_cfg_path),
+        std::slice::from_ref(&client_cfg_path),
         RenderOptions {
             path: input_file.clone(),
             sync_dir: None,
@@ -126,7 +126,7 @@ async fn e2e_collaborative_render_and_cas_dedup_over_real_encrypted_tcp() {
     // Second render with unchanged asset MUST achieve 100% BLAKE3 CAS cache hit (0 uploaded bytes!)
     let out_dir_2 = tmp.path().join("out_run2");
     let summary2 = run_distributed_render(
-        Some(&client_cfg_path),
+        std::slice::from_ref(&client_cfg_path),
         RenderOptions {
             path: input_file.clone(),
             sync_dir: None,
@@ -373,7 +373,7 @@ async fn e2e_multi_host_n_to_n_cluster_collaborative_render() {
     let out_dir = tmp.path().join("multi_out");
 
     let summary = run_distributed_render(
-        Some(&cfg_path),
+        std::slice::from_ref(&cfg_path),
         RenderOptions {
             path: proj,
             sync_dir: None,
@@ -648,7 +648,7 @@ async fn e2e_large_multichunk_artifact_streaming_and_custom_policy_guard() {
 
     let out_dir = tmp.path().join("big_out");
     let summary = run_distributed_render(
-        Some(&cfg_path),
+        std::slice::from_ref(&cfg_path),
         RenderOptions {
             path: big_in.clone(),
             sync_dir: None,
@@ -713,7 +713,7 @@ async fn e2e_large_multichunk_artifact_streaming_and_custom_policy_guard() {
     strict_cfg.save_to(&strict_cfg_path).unwrap();
 
     let err = run_distributed_render(
-        Some(&strict_cfg_path),
+        std::slice::from_ref(&strict_cfg_path),
         RenderOptions {
             path: big_in,
             sync_dir: None,
@@ -936,4 +936,115 @@ async fn e2e_parallel_http_range_download_and_fail_closed_sha256() {
     );
 
     server.abort();
+}
+
+#[tokio::test]
+async fn e2e_two_independent_clusters_render_collaboratively_in_parallel() {
+    // Prove a client can simultaneously connect to TWO completely independent Host clusters
+    // (different cluster_id AND different 256-bit auth_token!) + its own local worker!
+    let tmp = tempfile::tempdir().unwrap();
+
+    let mut cluster_a = ClusterConfig::new_random(0, 0);
+    cluster_a.host_hints.clear();
+    let mut cluster_b = ClusterConfig::new_random(0, 0);
+    cluster_b.host_hints.clear();
+    assert_ne!(cluster_a.cluster_id, cluster_b.cluster_id);
+    assert_ne!(cluster_a.auth_token, cluster_b.auth_token);
+
+    let host_a = start_host_daemon(HostRuntimeOptions {
+        config: HostConfig {
+            cluster: cluster_a,
+            dashboard_port: 0,
+            cas_limit_gb: 1,
+            auto_provision_engines: false,
+            allow_custom_commands: true,
+            dashboard_bind_lan: false,
+        },
+        cas_root: Some(tmp.path().join("cas_ca")),
+        work_root: Some(tmp.path().join("work_ca")),
+        enable_discovery: false,
+        enable_dashboard: false,
+    })
+    .await
+    .unwrap();
+
+    let host_b = start_host_daemon(HostRuntimeOptions {
+        config: HostConfig {
+            cluster: cluster_b,
+            dashboard_port: 0,
+            cas_limit_gb: 1,
+            auto_provision_engines: false,
+            allow_custom_commands: true,
+            dashboard_bind_lan: false,
+        },
+        cas_root: Some(tmp.path().join("cas_cb")),
+        work_root: Some(tmp.path().join("work_cb")),
+        enable_discovery: false,
+        enable_dashboard: false,
+    })
+    .await
+    .unwrap();
+
+    let mut cfg_a = host_a.config.cluster.clone();
+    cfg_a.host_hints = vec![format!("127.0.0.1:{}", host_a.tcp_addr.port())];
+    let path_a = tmp.path().join("friend_a.cluster.json");
+    cfg_a.save_to(&path_a).unwrap();
+
+    let mut cfg_b = host_b.config.cluster.clone();
+    cfg_b.host_hints = vec![format!("127.0.0.1:{}", host_b.tcp_addr.port())];
+    let path_b = tmp.path().join("friend_b.cluster.json");
+    cfg_b.save_to(&path_b).unwrap();
+
+    let proj = tmp.path().join("dual_cluster.txt");
+    fs::write(&proj, "TWO-INDEPENDENT-CLUSTERS").unwrap();
+    let out_dir = tmp.path().join("dual_out");
+
+    let summary = run_distributed_render(
+        &[path_a, path_b],
+        RenderOptions {
+            path: proj,
+            sync_dir: None,
+            out_dir: out_dir.clone(),
+            engine: Some("custom".into()),
+            frames: Some("1-10".into()),
+            split_mode: SplitMode::Frames,
+            local_mode: LocalMode::On,
+            samples: None,
+            device: "auto".into(),
+            format: Some("txt".into()),
+            res_x: None,
+            res_y: None,
+            to_video: None,
+            fps: None,
+            ffmpeg_codec: "auto".into(),
+            crf: 20,
+            custom_cmd: Some(custom_render_cmd()),
+            custom_preset: None,
+            auto_provision: false,
+            pack_assets: false,
+            require_remote: true,
+            timeout_secs: 4,
+            explicit_hosts: Vec::new(),
+            ndjson_progress: false,
+        },
+    )
+    .await
+    .expect("dual independent cluster collaborative render must succeed");
+
+    assert!(summary.ok);
+    assert_eq!(
+        summary.workers.len(),
+        3,
+        "must unite Host Cluster A + Host Cluster B + Local PC"
+    );
+    assert_eq!(summary.total_tasks, 10);
+    let sum_done: usize = summary.workers.iter().map(|w| w.tasks_completed).sum();
+    assert_eq!(sum_done, 10);
+    for f in 1..=10 {
+        let content = fs::read_to_string(out_dir.join(format!("frame_{f:04}.txt"))).unwrap();
+        assert!(content.contains(&format!("FRAME={f}|DATA=TWO-INDEPENDENT-CLUSTERS")));
+    }
+
+    host_a.shutdown();
+    host_b.shutdown();
 }

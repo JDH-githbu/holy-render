@@ -83,6 +83,10 @@ pub fn fix_windows_firewall(tcp_port: u16, discovery_port: u16) -> Result<String
         discovery_port
     };
 
+    // Allow LocalSubnet + private RFC1918 + Mesh VPN ranges (Radmin VPN 26/8, Tailscale 100.64/10, Hamachi 25/8),
+    // while keeping the public internet blocked!
+    let remote_scope = "LocalSubnet,26.0.0.0/8,100.64.0.0/10,25.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
+
     let cmds = [
         vec![
             "advfirewall".to_string(),
@@ -93,8 +97,9 @@ pub fn fix_windows_firewall(tcp_port: u16, discovery_port: u16) -> Result<String
             "dir=in".to_string(),
             "action=allow".to_string(),
             "protocol=TCP".to_string(),
+            "profile=any".to_string(),
             format!("localport={tcp_p}"),
-            "remoteip=LocalSubnet".to_string(),
+            format!("remoteip={remote_scope}"),
         ],
         vec![
             "advfirewall".to_string(),
@@ -105,8 +110,9 @@ pub fn fix_windows_firewall(tcp_port: u16, discovery_port: u16) -> Result<String
             "dir=in".to_string(),
             "action=allow".to_string(),
             "protocol=UDP".to_string(),
+            "profile=any".to_string(),
             format!("localport={udp_p}"),
-            "remoteip=LocalSubnet".to_string(),
+            format!("remoteip={remote_scope}"),
         ],
     ];
 
@@ -120,14 +126,14 @@ pub fn fix_windows_firewall(tcp_port: u16, discovery_port: u16) -> Result<String
 
     if all_ok {
         return Ok(format!(
-            "Added LocalSubnet Windows Firewall rules for TCP {tcp_p} and UDP {udp_p}."
+            "Added LAN + Mesh-VPN Windows Firewall rules for TCP {tcp_p} and UDP {udp_p}."
         ));
     }
 
     // Attempt UAC elevation for netsh commands
     let script = format!(
-        "netsh advfirewall firewall add rule name=\"Holy Render Host TCP\" dir=in action=allow protocol=TCP localport={tcp_p} remoteip=LocalSubnet; \
-         netsh advfirewall firewall add rule name=\"Holy Render Host UDP Discovery\" dir=in action=allow protocol=UDP localport={udp_p} remoteip=LocalSubnet"
+        "netsh advfirewall firewall add rule name=\"Holy Render Host TCP\" dir=in action=allow protocol=TCP profile=any localport={tcp_p} remoteip={remote_scope}; \
+         netsh advfirewall firewall add rule name=\"Holy Render Host UDP Discovery\" dir=in action=allow protocol=UDP profile=any localport={udp_p} remoteip={remote_scope}"
     );
     let elev = Command::new("powershell")
         .args([
@@ -142,7 +148,7 @@ pub fn fix_windows_firewall(tcp_port: u16, discovery_port: u16) -> Result<String
 
     match elev {
         Ok(s) if s.success() => Ok(format!(
-            "Requested elevation and added LocalSubnet Windows Firewall rules for TCP {tcp_p} and UDP {udp_p}."
+            "Requested elevation and added LAN + Mesh-VPN Windows Firewall rules for TCP {tcp_p} and UDP {udp_p}."
         )),
         _ => anyhow::bail!(
             "Administrator privileges required to add firewall rules. Run an elevated PowerShell and execute:\n  {script}"

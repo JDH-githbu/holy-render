@@ -659,7 +659,7 @@ pub fn run_batch_setup(
 }
 
 /// Interactive console wizard launched by `Setup-AI-Agent.bat` or `holy-render.exe agent-setup --interactive`.
-pub async fn run_interactive_wizard(exe_path: &Path, config_path: Option<&Path>) -> Result<()> {
+pub async fn run_interactive_wizard(exe_path: &Path, config_paths: &[PathBuf]) -> Result<()> {
     let roots = EnvRoots::current()?;
     let exe_canon = crate::config::clean_canonical_path(exe_path);
     let exe_dir = exe_canon
@@ -715,7 +715,7 @@ pub async fn run_interactive_wizard(exe_path: &Path, config_path: Option<&Path>)
 
         if upper == "T" {
             println!("\nProbing LAN cluster...");
-            match verify_cluster_connection(config_path, &[], 4).await {
+            match verify_cluster_connection(config_paths, &[], 4).await {
                 Ok(rep) => {
                     println!("Cluster ID : {}", rep.cluster_id);
                     println!("Local PC   : {} ({} pts)", rep.local_node.hostname, rep.local_node.compute_score);

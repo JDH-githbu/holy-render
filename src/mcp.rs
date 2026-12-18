@@ -12,7 +12,7 @@ const SERVER_NAME: &str = "holy-render";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Run the built-in Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
-pub async fn run_mcp_stdio_server(config_path: Option<PathBuf>) -> Result<()> {
+pub async fn run_mcp_stdio_server(config_paths: Vec<PathBuf>) -> Result<()> {
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
@@ -35,7 +35,7 @@ pub async fn run_mcp_stdio_server(config_path: Option<PathBuf>) -> Result<()> {
             }
         };
 
-        if let Some(resp) = handle_mcp_request(req, config_path.as_deref()).await {
+        if let Some(resp) = handle_mcp_request(req, &config_paths).await {
             write_json_line(&mut stdout, &resp).await?;
         }
     }
@@ -50,7 +50,7 @@ async fn write_json_line<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, val: &Valu
     Ok(())
 }
 
-pub async fn handle_mcp_request(req: Value, config_path: Option<&std::path::Path>) -> Option<Value> {
+pub async fn handle_mcp_request(req: Value, config_paths: &[PathBuf]) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -100,7 +100,7 @@ pub async fn handle_mcp_request(req: Value, config_path: Option<&std::path::Path
         "tools/call" => {
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let result = dispatch_tool_call(tool_name, args, config_path).await;
+            let result = dispatch_tool_call(tool_name, args, config_paths).await;
             match result {
                 Ok(payload) => Some(json!({
                     "jsonrpc": "2.0",
@@ -236,7 +236,7 @@ pub fn mcp_tool_definitions() -> Value {
 async fn dispatch_tool_call(
     tool: &str,
     args: Value,
-    config_path: Option<&std::path::Path>,
+    config_paths: &[PathBuf],
 ) -> Result<Value> {
     match tool {
         "holy_status" | "holy_connect" => {
@@ -254,7 +254,7 @@ async fn dispatch_tool_call(
                 })
                 .unwrap_or_default();
 
-            match verify_cluster_connection(config_path, &hosts, timeout).await {
+            match verify_cluster_connection(config_paths, &hosts, timeout).await {
                 Ok(rep) => Ok(serde_json::to_value(rep)?),
                 Err(e) => Ok(json!({
                     "ok": false,
@@ -307,7 +307,7 @@ async fn dispatch_tool_call(
                 explicit_hosts: Vec::new(),
                 ndjson_progress: false,
             };
-            let summary = run_distributed_render(config_path, opts).await?;
+            let summary = run_distributed_render(config_paths, opts).await?;
             Ok(serde_json::to_value(summary)?)
         }
         "holy_render_ffmpeg" => {
@@ -353,7 +353,7 @@ async fn dispatch_tool_call(
                 explicit_hosts: Vec::new(),
                 ndjson_progress: false,
             };
-            let summary = run_distributed_render(config_path, opts).await?;
+            let summary = run_distributed_render(config_paths, opts).await?;
             Ok(serde_json::to_value(summary)?)
         }
         "holy_render_custom" => {
@@ -395,7 +395,7 @@ async fn dispatch_tool_call(
                 explicit_hosts: Vec::new(),
                 ndjson_progress: false,
             };
-            let summary = run_distributed_render(config_path, opts).await?;
+            let summary = run_distributed_render(config_paths, opts).await?;
             Ok(serde_json::to_value(summary)?)
         }
         "holy_engines" => {

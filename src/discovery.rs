@@ -297,70 +297,106 @@ pub async fn run_discovery_responder(
     Ok(())
 }
 
-/// Fast 3-Layer Parallel Discovery Race with Early-Return Grace Window:
-/// 1. Direct TCP hints dial immediately in parallel (`FuturesUnordered`)
-/// 2. Multi-interface directed UDP subnet broadcast + IPv4 multicast run concurrently
-/// 3. Once at least one host authenticates, waits only a short 120 ms grace window for
-///    additional LAN hosts (instead of stalling 2500 ms on dead/unreachable/virtual hint IPs!).
-pub async fn discover_and_connect_hosts(
-    cluster: &ClusterConfig,
+fn looks_like_vpn_hint(addr: &str) -> bool {
+    let host_part = addr.split(':').next().unwrap_or("");
+    if let Ok(ip) = host_part.parse::<Ipv4Addr>() {
+        let o = ip.octets();
+        return o[0] == 26 || o[0] == 25 || (o[0] == 100 && (64..=127).contains(&o[1]));
+    }
+    false
+}
+
+/// Discover and authenticate against ALL hosts across ONE or MORE independent ClusterConfigs in parallel.
+/// Returns `(cluster_id, AuthenticatedHostConn)` deduplicated by `host_id` (keeping lowest latency).
+pub async fn discover_and_connect_clusters(
+    clusters: &[ClusterConfig],
     client_id: &str,
     client_hw: &NodeHardware,
     timeout: Duration,
     explicit_hosts: &[String],
-) -> Result<Vec<AuthenticatedHostConn>> {
-    let auth_key = cluster.auth_key()?;
-    let mut initial_candidates: Vec<(String, String)> = Vec::new();
-    let mut seen_addrs: HashSet<String> = HashSet::new();
+) -> Result<Vec<(String, AuthenticatedHostConn)>> {
+    if clusters.is_empty() {
+        return Ok(Vec::new());
+    }
 
-    for h in explicit_hosts {
-        let addr = normalize_host_addr(h, cluster.tcp_port);
-        if seen_addrs.insert(addr.clone()) {
-            initial_candidates.push((addr, "explicit".to_string()));
+    let connect_timeout = timeout.min(Duration::from_millis(3000));
+    let mut dialing: FuturesUnordered<
+        tokio::task::JoinHandle<Option<(String, AuthenticatedHostConn)>>,
+    > = FuturesUnordered::new();
+    let mut seen_cluster_addrs: HashSet<(String, String)> = HashSet::new();
+    let mut has_vpn_or_multi = clusters.len() > 1;
+
+    let (udp_tx, mut udp_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(ClusterConfig, String, String)>();
+    let mut udp_tasks = Vec::new();
+
+    for cluster in clusters {
+        let auth_key = cluster.auth_key()?;
+        let mut initial_candidates: Vec<(String, String)> = Vec::new();
+
+        for h in explicit_hosts {
+            let addr = normalize_host_addr(h, cluster.tcp_port);
+            if seen_cluster_addrs.insert((cluster.cluster_id.clone(), addr.clone())) {
+                if looks_like_vpn_hint(&addr) {
+                    has_vpn_or_multi = true;
+                }
+                initial_candidates.push((addr, "explicit".to_string()));
+            }
+        }
+        for h in &cluster.host_hints {
+            let addr = normalize_host_addr(h, cluster.tcp_port);
+            if seen_cluster_addrs.insert((cluster.cluster_id.clone(), addr.clone())) {
+                if looks_like_vpn_hint(&addr) {
+                    has_vpn_or_multi = true;
+                }
+                initial_candidates.push((addr, "direct-hint".to_string()));
+            }
+        }
+        if initial_candidates.len() > 2 {
+            has_vpn_or_multi = true;
+        }
+
+        // Launch Layer 2/3 UDP multi-NIC discovery in background for this cluster
+        let cluster_udp = cluster.clone();
+        let udp_window = if initial_candidates.is_empty() {
+            timeout.min(Duration::from_millis(900))
+        } else {
+            timeout.min(Duration::from_millis(450))
+        };
+        let tx_c = udp_tx.clone();
+        udp_tasks.push(tokio::spawn(async move {
+            let (inner_tx, mut inner_rx) = tokio::sync::mpsc::unbounded_channel();
+            let c_for_fwd = cluster_udp.clone();
+            let fwd = tokio::spawn(async move {
+                while let Some((addr, via)) = inner_rx.recv().await {
+                    let _ = tx_c.send((c_for_fwd.clone(), addr, via));
+                }
+            });
+            udp_discover_stream(&cluster_udp, &auth_key, udp_window, inner_tx).await;
+            let _ = fwd.await;
+        }));
+
+        for (addr, via) in initial_candidates {
+            let cluster_c = cluster.clone();
+            let cid_c = client_id.to_string();
+            let hw_c = client_hw.clone();
+            dialing.push(tokio::spawn(async move {
+                let cluster_id = cluster_c.cluster_id.clone();
+                connect_and_authenticate(&addr, &cluster_c, &cid_c, &hw_c, &via, connect_timeout)
+                    .await
+                    .ok()
+                    .map(|conn| (cluster_id, conn))
+            }));
         }
     }
-    for h in &cluster.host_hints {
-        let addr = normalize_host_addr(h, cluster.tcp_port);
-        if seen_addrs.insert(addr.clone()) {
-            initial_candidates.push((addr, "direct-hint".to_string()));
-        }
-    }
+    // Drop our own sender so udp_rx closes once all cluster UDP tasks finish
+    drop(udp_tx);
 
-    let connect_timeout = timeout.min(Duration::from_millis(2000));
-    let (udp_tx, mut udp_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
-
-    // Spawn Layer 2/3 UDP multi-NIC discovery in background so it never delays Layer 1!
-    let cluster_udp = cluster.clone();
-    let udp_window = if initial_candidates.is_empty() {
-        timeout.min(Duration::from_millis(900))
-    } else {
-        timeout.min(Duration::from_millis(450))
-    };
-    let udp_task = tokio::spawn(async move {
-        udp_discover_stream(&cluster_udp, &auth_key, udp_window, udp_tx).await;
-    });
-
-    let mut dialing: FuturesUnordered<tokio::task::JoinHandle<Option<AuthenticatedHostConn>>> =
-        FuturesUnordered::new();
-
-    let spawn_dial = |addr: String, via: String| {
-        let cluster_c = cluster.clone();
-        let client_id_c = client_id.to_string();
-        let hw_c = client_hw.clone();
-        tokio::spawn(async move {
-            connect_and_authenticate(&addr, &cluster_c, &client_id_c, &hw_c, &via, connect_timeout)
-                .await
-                .ok()
-        })
-    };
-
-    for (addr, via) in initial_candidates {
-        dialing.push(spawn_dial(addr, via));
-    }
-
-    let mut best_by_host: HashMap<String, AuthenticatedHostConn> = HashMap::new();
+    // Use 400ms grace window when VPN or multiple clusters/hosts are configured (so 150-250ms Radmin Relay peers join cleanly!),
+    // and 120ms for single direct local LAN host.
+    let grace_ms = if has_vpn_or_multi { 400 } else { 120 };
+    let mut best_by_host: HashMap<String, (String, AuthenticatedHostConn)> = HashMap::new();
     let overall_deadline = Instant::now() + timeout.max(Duration::from_millis(500));
-    // Once first host connects, collect other fast peers for at most 120ms then return immediately!
     let mut grace_deadline: Option<Instant> = None;
     let mut udp_closed = false;
 
@@ -383,9 +419,17 @@ pub async fn discover_and_connect_hosts(
             }
             maybe_udp = udp_rx.recv(), if !udp_closed => {
                 match maybe_udp {
-                    Some((addr, via)) => {
-                        if seen_addrs.insert(addr.clone()) {
-                            dialing.push(spawn_dial(addr, via));
+                    Some((cluster_c, addr, via)) => {
+                        if seen_cluster_addrs.insert((cluster_c.cluster_id.clone(), addr.clone())) {
+                            let cid_c = client_id.to_string();
+                            let hw_c = client_hw.clone();
+                            dialing.push(tokio::spawn(async move {
+                                let cluster_id = cluster_c.cluster_id.clone();
+                                connect_and_authenticate(&addr, &cluster_c, &cid_c, &hw_c, &via, connect_timeout)
+                                    .await
+                                    .ok()
+                                    .map(|conn| (cluster_id, conn))
+                            }));
                         }
                     }
                     None => {
@@ -394,37 +438,57 @@ pub async fn discover_and_connect_hosts(
                 }
             }
             maybe_conn = dialing.next(), if !dialing.is_empty() => {
-                if let Some(Ok(Some(conn))) = maybe_conn {
+                if let Some(Ok(Some((cluster_id, conn)))) = maybe_conn {
                     let key = conn.host.host_id.clone();
                     match best_by_host.get(&key) {
-                        Some(existing) if existing.host.latency_ms <= conn.host.latency_ms => {}
+                        Some((_, existing)) if existing.host.latency_ms <= conn.host.latency_ms => {}
                         _ => {
-                            best_by_host.insert(key, conn);
+                            best_by_host.insert(key, (cluster_id, conn));
                         }
                     }
                     if grace_deadline.is_none() {
-                        grace_deadline = Some(Instant::now() + Duration::from_millis(120));
+                        grace_deadline = Some(Instant::now() + Duration::from_millis(grace_ms));
                     }
                 }
             }
         }
     }
 
-    // Abort leftover slow hint dials & background UDP sockets immediately
-    udp_task.abort();
+    for t in udp_tasks {
+        t.abort();
+    }
     for h in dialing {
         h.abort();
     }
 
-    let mut conns: Vec<AuthenticatedHostConn> = best_by_host.into_values().collect();
+    let mut conns: Vec<(String, AuthenticatedHostConn)> = best_by_host.into_values().collect();
     conns.sort_by(|a, b| {
-        b.host
+        b.1.host
             .hardware
             .compute_score
-            .cmp(&a.host.hardware.compute_score)
-            .then_with(|| a.host.latency_ms.cmp(&b.host.latency_ms))
+            .cmp(&a.1.host.hardware.compute_score)
+            .then_with(|| a.1.host.latency_ms.cmp(&b.1.host.latency_ms))
     });
     Ok(conns)
+}
+
+/// Single-cluster convenience wrapper around `discover_and_connect_clusters`.
+pub async fn discover_and_connect_hosts(
+    cluster: &ClusterConfig,
+    client_id: &str,
+    client_hw: &NodeHardware,
+    timeout: Duration,
+    explicit_hosts: &[String],
+) -> Result<Vec<AuthenticatedHostConn>> {
+    let pairs = discover_and_connect_clusters(
+        std::slice::from_ref(cluster),
+        client_id,
+        client_hw,
+        timeout,
+        explicit_hosts,
+    )
+    .await?;
+    Ok(pairs.into_iter().map(|(_, conn)| conn).collect())
 }
 
 async fn udp_discover_stream(

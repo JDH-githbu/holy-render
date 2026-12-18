@@ -414,3 +414,40 @@ fn parallel_multithreaded_zip_extraction_full_and_filtered() {
     assert!(filt_dir.join("ffmpeg-pkg/bin/ffprobe.exe").is_file());
     assert!(!filt_dir.join("ffmpeg-pkg/doc").exists());
 }
+
+#[test]
+fn lan_interface_classification_separates_mesh_vpn_from_local_hypervisors() {
+    use holy_render::config::classify_ipv4_interface;
+    use std::net::Ipv4Addr;
+
+    // Physical LAN -> highest priority (100), not virtual, not vpn
+    let (v, vpn, prio) = classify_ipv4_interface("Ethernet", Ipv4Addr::new(192, 168, 178, 48));
+    assert!(!v && !vpn && prio == 100);
+
+    // Radmin VPN (26.x.x.x), Tailscale (100.64.x.x), ZeroTier, BridgeVPN -> vpn=true, virtual=false (included in host_hints!)
+    for (name, ip) in [
+        ("Radmin VPN", Ipv4Addr::new(26, 42, 11, 7)),
+        ("Tailscale", Ipv4Addr::new(100, 88, 12, 3)),
+        ("ZeroTier One [abc]", Ipv4Addr::new(10, 147, 17, 5)),
+        ("BridgeVPN Adapter", Ipv4Addr::new(10, 8, 0, 2)),
+    ] {
+        let (is_virt, is_vpn, p) = classify_ipv4_interface(name, ip);
+        assert!(
+            !is_virt && is_vpn && p == 85,
+            "mesh VPN {name} ({ip}) must be classified as non-virtual VPN with priority 85"
+        );
+    }
+
+    // WSL / Hyper-V / Docker -> virtual=true, vpn=false (excluded from host_hints!)
+    for (name, ip) in [
+        ("vEthernet (WSL (Hyper-V firewall))", Ipv4Addr::new(172, 20, 240, 1)),
+        ("vEthernet (Default Switch)", Ipv4Addr::new(172, 22, 192, 1)),
+        ("docker0", Ipv4Addr::new(172, 17, 0, 1)),
+    ] {
+        let (is_virt, is_vpn, p) = classify_ipv4_interface(name, ip);
+        assert!(
+            is_virt && !is_vpn && p <= 30,
+            "hypervisor adapter {name} ({ip}) must be classified as local virtual (prio <= 30)"
+        );
+    }
+}

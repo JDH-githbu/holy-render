@@ -54,7 +54,8 @@ async fn main() -> ExitCode {
 async fn dispatch(cli: Cli) -> Result<ExitCode> {
     let json_mode = cli.json;
     let ndjson_mode = cli.ndjson;
-    let cfg_path = cli.config.as_deref();
+    let cfg_paths = cli.config;
+    let first_cfg = cfg_paths.first().map(|p| p.as_path());
 
     match cli.command {
         Commands::Host(args) => {
@@ -138,12 +139,20 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         }
 
         Commands::Connect(args) | Commands::Status(args) => {
-            let report = verify_cluster_connection(cfg_path, &args.hosts, args.timeout).await?;
+            let report = verify_cluster_connection(&cfg_paths, &args.hosts, args.timeout).await?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                println!("Holy Render Cluster: {}", report.cluster_id);
-                println!("Config Source      : {}", report.config_source);
+                if report.cluster_ids.len() > 1 {
+                    println!(
+                        "Holy Render Clusters ({}): {}",
+                        report.cluster_ids.len(),
+                        report.cluster_ids.join(", ")
+                    );
+                } else {
+                    println!("Holy Render Cluster: {}", report.cluster_id);
+                }
+                println!("Config Source      : {}", report.config_sources.join(", "));
                 println!(
                     "Local PC           : {} | {} | {} pts",
                     report.local_node.hostname,
@@ -209,7 +218,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                 ndjson_progress: ndjson_mode,
             };
 
-            let summary = run_distributed_render(cfg_path, opts).await?;
+            let summary = run_distributed_render(&cfg_paths, opts).await?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
             } else if !ndjson_mode {
@@ -292,7 +301,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         },
 
         Commands::ExportKit(args) => {
-            let (mut cluster, src) = match ClusterConfig::discover_and_load(cfg_path) {
+            let (mut cluster, src) = match ClusterConfig::discover_and_load(first_cfg) {
                 Ok(c) => c,
                 Err(_) => {
                     let (hc, p) = HostConfig::load_or_init(None, None, None, None, None)?;
@@ -334,7 +343,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                 .to_path_buf();
 
             if args.interactive {
-                run_interactive_wizard(&exe_path, cfg_path).await?;
+                run_interactive_wizard(&exe_path, &cfg_paths).await?;
                 return Ok(ExitCode::SUCCESS);
             }
 
@@ -433,13 +442,16 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                 println!("  Score      : {} pts", report.hardware.compute_score);
                 println!("  LAN NICs   :");
                 for nic in &report.lan_interfaces {
+                    let kind = if nic.is_vpn {
+                        "vpn"
+                    } else if nic.is_virtual {
+                        "virtual"
+                    } else {
+                        "physical"
+                    };
                     println!(
                         "    - {} | ip={} bcast={} | {} (prio {})",
-                        nic.name,
-                        nic.ip,
-                        nic.broadcast,
-                        if nic.is_virtual { "virtual" } else { "physical" },
-                        nic.priority
+                        nic.name, nic.ip, nic.broadcast, kind, nic.priority
                     );
                 }
                 println!("  Firewall   : {}", report.firewall_note);
@@ -455,7 +467,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         }
 
         Commands::Mcp => {
-            run_mcp_stdio_server(cli.config).await?;
+            run_mcp_stdio_server(cfg_paths).await?;
             Ok(ExitCode::SUCCESS)
         }
     }

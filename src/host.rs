@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -165,6 +166,7 @@ pub async fn start_host_daemon(opts: HostRuntimeOptions) -> Result<RunningHost> 
         hw: hw_shared,
         engines: engines_shared,
         hub: Arc::clone(&hub),
+        active_tasks: Arc::new(AtomicUsize::new(0)),
     });
 
     let mut accept_sd = shutdown_rx.clone();
@@ -211,7 +213,54 @@ struct HostSharedCtx {
     hw: Arc<RwLock<NodeHardware>>,
     engines: Arc<RwLock<Vec<EngineInstall>>>,
     hub: Arc<DashboardHub>,
+    active_tasks: Arc<AtomicUsize>,
 }
+
+/// RAII Windows anti-sleep guard: keeps the Host PC awake while >= 1 render task is running
+/// (preventing overnight renders from dropping mid-job), and restores normal sleep once idle.
+struct RenderAwakeGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl RenderAwakeGuard {
+    fn acquire(counter: Arc<AtomicUsize>) -> Self {
+        let prev = counter.fetch_add(1, Ordering::SeqCst);
+        if prev == 0 {
+            set_system_awake(true);
+        }
+        Self { counter }
+    }
+}
+
+impl Drop for RenderAwakeGuard {
+    fn drop(&mut self) {
+        let prev = self.counter.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 {
+            set_system_awake(false);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn set_system_awake(keep_awake: bool) {
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetThreadExecutionState(esFlags: u32) -> u32;
+    }
+    let flags = if keep_awake {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    unsafe {
+        let _ = SetThreadExecutionState(flags);
+    }
+}
+
+#[cfg(not(windows))]
+fn set_system_awake(_keep_awake: bool) {}
 
 async fn handle_client_connection(
     stream: TcpStream,
@@ -656,6 +705,7 @@ async fn run_dispatched_task(
     active_cancels: Arc<Mutex<HashMap<(String, u64), oneshot::Sender<()>>>>,
     cancel_rx: oneshot::Receiver<()>,
 ) {
+    let _awake_guard = RenderAwakeGuard::acquire(Arc::clone(&ctx.active_tasks));
     let t0 = Instant::now();
     let host_name = ctx.hw.read().await.hostname.clone();
 

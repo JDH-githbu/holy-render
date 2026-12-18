@@ -16,7 +16,9 @@ use crate::cas::{
     BLOB_STREAM_CHUNK_SIZE,
 };
 use crate::config::ClusterConfig;
-use crate::discovery::{discover_and_connect_hosts, AuthenticatedHostConn, DiscoveredHost};
+use crate::discovery::{
+    discover_and_connect_clusters, AuthenticatedHostConn, DiscoveredHost,
+};
 use crate::engines::blender::{
     compute_sample_chunks, compute_tile_grid, finalize_merged_exr, merge_sample_exrs,
     pack_blend_staged, probe_blend, stitch_tiles, BlendProbe,
@@ -98,7 +100,11 @@ pub struct WorkerContribution {
 pub struct ConnectReport {
     pub ok: bool,
     pub cluster_id: String,
+    #[serde(default)]
+    pub cluster_ids: Vec<String>,
     pub config_source: String,
+    #[serde(default)]
+    pub config_sources: Vec<String>,
     pub local_node: NodeHardware,
     pub local_engines: Vec<EngineInstall>,
     pub hosts: Vec<DiscoveredHost>,
@@ -117,20 +123,21 @@ pub fn is_video_file_path(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Discover and verify LAN connection to all paired Host PCs in the cluster.
+/// Discover and verify LAN/VPN connection to all paired Host PCs across one or more configured clusters.
 pub async fn verify_cluster_connection(
-    config_path: Option<&Path>,
+    config_paths: &[PathBuf],
     explicit_hosts: &[String],
     timeout_secs: u64,
 ) -> Result<ConnectReport> {
     let t0 = Instant::now();
-    let (mut cluster, cfg_src) = ClusterConfig::discover_and_load(config_path)?;
+    let mut loaded = ClusterConfig::discover_all(config_paths)?;
     let local_hw = tokio::task::spawn_blocking(NodeHardware::probe).await?;
     let local_engines = tokio::task::spawn_blocking(detect_all_engines).await?;
     let client_id = format!("client-{}", Uuid::new_v4());
 
-    let conns = discover_and_connect_hosts(
-        &cluster,
+    let clusters: Vec<ClusterConfig> = loaded.iter().map(|(c, _)| c.clone()).collect();
+    let conns = discover_and_connect_clusters(
+        &clusters,
         &client_id,
         &local_hw,
         Duration::from_secs(timeout_secs.max(1)),
@@ -139,15 +146,25 @@ pub async fn verify_cluster_connection(
     .await?;
 
     let mut hosts = Vec::new();
-    for conn in conns {
-        cluster.record_discovered_hint(&conn.host.address, &cfg_src);
+    for (cid, conn) in conns {
+        if let Some((cfg, src)) = loaded.iter_mut().find(|(c, _)| c.cluster_id == cid) {
+            cfg.record_discovered_hint(&conn.host.address, src);
+        }
         hosts.push(conn.host);
     }
 
+    let cluster_ids: Vec<String> = loaded.iter().map(|(c, _)| c.cluster_id.clone()).collect();
+    let config_sources: Vec<String> = loaded
+        .iter()
+        .map(|(_, p)| p.to_string_lossy().to_string())
+        .collect();
+
     Ok(ConnectReport {
         ok: !hosts.is_empty(),
-        cluster_id: cluster.cluster_id,
-        config_source: cfg_src.to_string_lossy().to_string(),
+        cluster_id: cluster_ids.first().cloned().unwrap_or_default(),
+        cluster_ids,
+        config_source: config_sources.first().cloned().unwrap_or_default(),
+        config_sources,
         local_node: local_hw,
         local_engines,
         hosts,
@@ -740,9 +757,10 @@ fn emit_ndjson(enabled: bool, value: serde_json::Value) {
     }
 }
 
-/// Orchestrate a full collaborative distributed render across discovered LAN host(s) + local PC.
+/// Orchestrate a full collaborative distributed render across ALL discovered LAN/VPN host(s)
+/// (across one or more independent clusters) + local PC.
 pub async fn run_distributed_render(
-    config_path: Option<&Path>,
+    config_paths: &[PathBuf],
     opts: RenderOptions,
 ) -> Result<RenderSummary> {
     let t_job = Instant::now();
@@ -756,20 +774,23 @@ pub async fn run_distributed_render(
     let local_hw = tokio::task::spawn_blocking(NodeHardware::probe).await?;
     let client_id = format!("client-{}", Uuid::new_v4());
 
-    // 1. Discover and connect to remote LAN host(s)
+    // 1. Discover and connect to ALL remote LAN/VPN host(s) across all configured cluster(s)
     let mut remote_sessions: Vec<Arc<RemoteHostSession>> = Vec::new();
-    match ClusterConfig::discover_and_load(config_path) {
-        Ok((mut cluster, cfg_src)) => {
-            let conns = discover_and_connect_hosts(
-                &cluster,
+    match ClusterConfig::discover_all(config_paths) {
+        Ok(mut loaded) => {
+            let clusters: Vec<ClusterConfig> = loaded.iter().map(|(c, _)| c.clone()).collect();
+            let conns = discover_and_connect_clusters(
+                &clusters,
                 &client_id,
                 &local_hw,
                 Duration::from_secs(opts.timeout_secs.max(1)),
                 &opts.explicit_hosts,
             )
             .await?;
-            for conn in conns {
-                cluster.record_discovered_hint(&conn.host.address, &cfg_src);
+            for (cid, conn) in conns {
+                if let Some((cfg, src)) = loaded.iter_mut().find(|(c, _)| c.cluster_id == cid) {
+                    cfg.record_discovered_hint(&conn.host.address, src);
+                }
                 remote_sessions.push(RemoteHostSession::spawn(conn));
             }
         }

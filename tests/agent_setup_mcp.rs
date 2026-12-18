@@ -158,7 +158,7 @@ async fn mcp_jsonrpc_protocol_initialize_list_and_call() {
             "method": "initialize",
             "params": { "protocolVersion": "2024-11-05" }
         }),
-        None,
+        &[],
     )
     .await
     .unwrap();
@@ -172,7 +172,7 @@ async fn mcp_jsonrpc_protocol_initialize_list_and_call() {
             "jsonrpc": "2.0",
             "method": "notifications/initialized"
         }),
-        None,
+        &[],
     )
     .await;
     assert!(notif.is_none());
@@ -183,7 +183,7 @@ async fn mcp_jsonrpc_protocol_initialize_list_and_call() {
             "id": 2,
             "method": "tools/list"
         }),
-        None,
+        &[],
     )
     .await
     .unwrap();
@@ -219,7 +219,7 @@ async fn mcp_jsonrpc_protocol_initialize_list_and_call() {
                 "arguments": { "action": "list" }
             }
         }),
-        None,
+        &[],
     )
     .await
     .unwrap();
@@ -232,7 +232,7 @@ async fn mcp_jsonrpc_protocol_initialize_list_and_call() {
             "id": 4,
             "method": "nonexistent/method"
         }),
-        None,
+        &[],
     )
     .await
     .unwrap();

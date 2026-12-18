@@ -12,9 +12,9 @@ use crate::config::{DEFAULT_DISCOVERY_PORT, DEFAULT_TCP_PORT};
     long_about = "Holy Render unites powerful LAN PCs and weaker laptops to render Blender, FFmpeg, and custom CLI projects together with zero manual configuration.\n\nSupports both clean subcommands and natural agent flags like:\n  holy-render.exe --connect --start render --path scene.blend --frames 1-120 --out ./renders"
 )]
 pub struct Cli {
-    /// Path to holy-render.cluster.json (auto-detected next to exe or in cwd if omitted)
+    /// Path(s) to *.cluster.json (repeatable for connecting to multiple independent Host clusters; auto-discovers all *.cluster.json next to exe or in ./clusters/ if omitted)
     #[arg(long, global = true)]
-    pub config: Option<PathBuf>,
+    pub config: Vec<PathBuf>,
 
     /// Emit machine-readable JSON output (ideal for AI agents)
     #[arg(long, global = true)]
