@@ -1157,3 +1157,307 @@ async fn e2e_two_concurrent_clients_same_host_semaphore_no_dir_collision_and_orp
 
     running.shutdown();
 }
+
+#[tokio::test]
+async fn e2e_parallel_range_download_seek_write_and_rejects_range_overflow() {
+    use axum::http::{header, HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::Router;
+    use holy_render::engines::provision::download_and_verify;
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+
+    // 6 MiB payload (> 4 MiB threshold so 8-way parallel Range + shared Arc<File> seek_write activates!)
+    let mut payload = vec![0u8; 6 * 1024 * 1024];
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b = ((i * 31 + (i >> 8) * 17) & 0xFF) as u8;
+    }
+    let expected_sha = {
+        let mut h = Sha256::new();
+        h.update(&payload);
+        hex::encode(h.finalize())
+    };
+    let payload_arc = Arc::new(payload);
+
+    let p_good = Arc::clone(&payload_arc);
+    let p_rogue = Arc::clone(&payload_arc);
+
+    let app = Router::new()
+        .route(
+            "/good.bin",
+            get(move |headers: HeaderMap| {
+                let data = Arc::clone(&p_good);
+                async move {
+                    if let Some(r) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                        if let Some(spec) = r.strip_prefix("bytes=") {
+                            if let Some((a, b)) = spec.split_once('-') {
+                                let start: usize = a.parse().unwrap_or(0);
+                                let end: usize = b.parse().unwrap_or(data.len() - 1).min(data.len() - 1);
+                                let slice = data[start..=end].to_vec();
+                                return (
+                                    StatusCode::PARTIAL_CONTENT,
+                                    [
+                                        (header::ACCEPT_RANGES, "bytes".to_string()),
+                                        (header::CONTENT_LENGTH, slice.len().to_string()),
+                                    ],
+                                    slice,
+                                )
+                                    .into_response();
+                            }
+                        }
+                    }
+                    (
+                        StatusCode::OK,
+                        [
+                            (header::ACCEPT_RANGES, "bytes".to_string()),
+                            (header::CONTENT_LENGTH, data.len().to_string()),
+                        ],
+                        (*data).clone(),
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/rogue.bin",
+            get(move |headers: HeaderMap| {
+                let data = Arc::clone(&p_rogue);
+                async move {
+                    // Rogue server claims 206 Partial Content for a range request, but overflows by returning the ENTIRE 6 MiB!
+                    let status = if headers.contains_key(header::RANGE) {
+                        StatusCode::PARTIAL_CONTENT
+                    } else {
+                        StatusCode::OK
+                    };
+                    (
+                        status,
+                        [
+                            (header::ACCEPT_RANGES, "bytes".to_string()),
+                            (header::CONTENT_LENGTH, data.len().to_string()),
+                        ],
+                        (*data).clone(),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let http = reqwest::Client::new();
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Valid 8-way parallel Range download using shared Arc<File> seek_write must match SHA-256 identically!
+    let good_dest = tmp.path().join("good.bin");
+    download_and_verify(
+        &http,
+        &format!("http://{addr}/good.bin"),
+        &good_dest,
+        Some(&expected_sha),
+    )
+    .await
+    .expect("8-way parallel seek_write download must succeed with matching SHA-256");
+    assert_eq!(fs::metadata(&good_dest).unwrap().len(), 6 * 1024 * 1024);
+
+    // 2. Rogue server returning overflow bytes for Range request MUST fail AND delete partial file!
+    let rogue_dest = tmp.path().join("rogue.bin");
+    let err = download_and_verify(
+        &http,
+        &format!("http://{addr}/rogue.bin"),
+        &rogue_dest,
+        Some(&expected_sha),
+    )
+    .await
+    .expect_err("range overflow must be rejected");
+    assert!(
+        err.to_string().to_lowercase().contains("more bytes")
+            || err.to_string().to_lowercase().contains("overflow")
+            || err.to_string().to_lowercase().contains("range"),
+        "expected range overflow error, got: {err}"
+    );
+    assert!(
+        !rogue_dest.exists(),
+        "failed parallel download MUST remove partial destination file"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn e2e_resilient_sync_manifest_and_sticky_dashboard_active_job() {
+    use holy_render::crypto::{
+        compute_client_proof, compute_host_proof, constant_time_eq, derive_session_keys,
+        random_nonce32, read_plain_frame, write_plain_frame, EncryptedReader,
+    };
+    use holy_render::dashboard::DashboardHub;
+    use holy_render::hardware::NodeHardware;
+    use holy_render::protocol::{
+        bincode_deserialize_bounded, bincode_serialize, HandshakeMsg, WireMsg, MAX_HANDSHAKE_BYTES,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Part A: Verify DashboardHub sticky deterministic active_job + sorted active_jobs
+    let dummy_cluster = ClusterConfig::new_random(0, 0);
+    let hub = DashboardHub::new(
+        dummy_cluster,
+        "host-sticky".into(),
+        &NodeHardware::probe(),
+        Vec::new(),
+        0,
+    );
+    hub.record_task_state(
+        "job-beta", "custom", "Beta", 2, "t1", "F1", "running", Some("H".into()), Some("host".into()),
+    )
+    .await;
+    hub.record_task_state(
+        "job-alpha", "custom", "Alpha", 2, "t1", "F1", "running", Some("H".into()), Some("host".into()),
+    )
+    .await;
+    {
+        let snap = hub.snapshot.read().await;
+        // Must stay sticky on `job-beta` (not flicker to `job-alpha`), while `active_jobs` lists both sorted!
+        assert_eq!(snap.active_job.as_ref().unwrap().job_id, "job-beta");
+        assert_eq!(snap.active_jobs_count, 2);
+        let ids: Vec<&str> = snap.active_jobs.iter().map(|j| j.job_id.as_str()).collect();
+        assert_eq!(ids, vec!["job-alpha", "job-beta"]);
+    }
+    hub.clear_active_job("job-beta").await;
+    {
+        let snap = hub.snapshot.read().await;
+        assert_eq!(snap.active_job.as_ref().unwrap().job_id, "job-alpha");
+        assert_eq!(snap.active_jobs_count, 1);
+    }
+
+    // Part B: Real E2E resilient sync_manifest:
+    // Connect to Host A (healthy) + Host B (authenticates cleanly, then drops TCP right when CheckBlobs arrives during sync_manifest!).
+    // The distributed render MUST exclude dead Host B and complete cleanly on Host A!
+    let mut cluster_a = ClusterConfig::new_random(0, 0);
+    cluster_a.host_hints.clear();
+    let host_a = start_host_daemon(HostRuntimeOptions {
+        config: HostConfig {
+            cluster: cluster_a,
+            dashboard_port: 0,
+            cas_limit_gb: 1,
+            auto_provision_engines: false,
+            allow_custom_commands: true,
+            dashboard_bind_lan: false,
+            max_concurrent_tasks: 1,
+        },
+        cas_root: Some(tmp.path().join("cas_a")),
+        work_root: Some(tmp.path().join("work_a")),
+        enable_discovery: false,
+        enable_dashboard: false,
+    })
+    .await
+    .unwrap();
+
+    // Mock Host B: passes full BLAKE3-HMAC challenge-response, then drops socket on first WireMsg (CheckBlobs)!
+    let cluster_b = ClusterConfig::new_random(0, 0);
+    let auth_key_b = cluster_b.auth_key().unwrap();
+    let cid_b = cluster_b.cluster_id.clone();
+    let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    let mock_b_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener_b.accept().await {
+            let (mut rd, mut wr) = stream.into_split();
+            let hello_raw = read_plain_frame(&mut rd).await.unwrap();
+            let HandshakeMsg::ClientHello { client_nonce, .. } =
+                bincode_deserialize_bounded(&hello_raw, MAX_HANDSHAKE_BYTES).unwrap()
+            else {
+                return;
+            };
+            let host_nonce = random_nonce32();
+            let host_proof = compute_host_proof(&auth_key_b, &cid_b, &client_nonce, &host_nonce);
+            let ch = HandshakeMsg::HostChallenge {
+                host_nonce,
+                host_proof,
+                host_id: "dying-host-b".into(),
+                host_hardware: NodeHardware::probe(),
+                dashboard_port: 0,
+                engines: Vec::new(),
+            };
+            write_plain_frame(&mut wr, &bincode_serialize(&ch).unwrap())
+                .await
+                .unwrap();
+            let auth_raw = read_plain_frame(&mut rd).await.unwrap();
+            let HandshakeMsg::ClientAuth { client_proof } =
+                bincode_deserialize_bounded(&auth_raw, MAX_HANDSHAKE_BYTES).unwrap()
+            else {
+                return;
+            };
+            let exp = compute_client_proof(&auth_key_b, &cid_b, &host_nonce, &client_nonce);
+            assert!(constant_time_eq(&client_proof, &exp));
+            write_plain_frame(&mut wr, &bincode_serialize(&HandshakeMsg::AuthAccepted).unwrap())
+                .await
+                .unwrap();
+            let (c2h, _) = derive_session_keys(&auth_key_b, &client_nonce, &host_nonce);
+            let mut enc_rd = EncryptedReader::new(rd, &c2h);
+            // Wait for CheckBlobs from sync_manifest, then drop connection abruptly!
+            let _first_msg: Result<WireMsg, _> = enc_rd.recv_msg().await;
+            drop(enc_rd);
+            drop(wr);
+        }
+    });
+
+    let mut cfg_a = host_a.config.cluster.clone();
+    cfg_a.host_hints = vec![format!("127.0.0.1:{}", host_a.tcp_addr.port())];
+    let path_a = tmp.path().join("healthy_a.cluster.json");
+    cfg_a.save_to(&path_a).unwrap();
+
+    let mut cfg_b = cluster_b.clone();
+    cfg_b.host_hints = vec![format!("127.0.0.1:{}", addr_b.port())];
+    let path_b = tmp.path().join("dying_b.cluster.json");
+    cfg_b.save_to(&path_b).unwrap();
+
+    let proj = tmp.path().join("resilient.txt");
+    fs::write(&proj, "SURVIVE-ONE-DEAD-HOST").unwrap();
+    let out_dir = tmp.path().join("resilient_out");
+
+    let summary = run_distributed_render(
+        &[path_a, path_b],
+        RenderOptions {
+            path: proj,
+            sync_dir: None,
+            out_dir: out_dir.clone(),
+            engine: Some("custom".into()),
+            frames: Some("1-3".into()),
+            split_mode: SplitMode::Frames,
+            local_mode: LocalMode::Off, // force remote-only so Host A MUST carry the job!
+            samples: None,
+            device: "auto".into(),
+            format: Some("txt".into()),
+            res_x: None,
+            res_y: None,
+            to_video: None,
+            fps: None,
+            ffmpeg_codec: "auto".into(),
+            crf: 20,
+            custom_cmd: Some(custom_render_cmd()),
+            custom_preset: None,
+            auto_provision: false,
+            pack_assets: false,
+            require_remote: true,
+            timeout_secs: 4,
+            explicit_hosts: Vec::new(),
+            ndjson_progress: false,
+        },
+    )
+    .await
+    .expect("render MUST succeed on healthy Host A even when Host B dies during sync_manifest");
+
+    assert!(summary.ok);
+    assert_eq!(summary.workers.len(), 1, "only healthy Host A should remain in workers");
+    for f in 1..=3 {
+        let c = fs::read_to_string(out_dir.join(format!("frame_{f:04}.txt"))).unwrap();
+        assert!(c.contains(&format!("FRAME={f}|DATA=SURVIVE-ONE-DEAD-HOST")));
+    }
+
+    host_a.shutdown();
+    let _ = mock_b_task.await;
+}

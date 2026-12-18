@@ -520,3 +520,112 @@ fn lan_interface_classification_separates_mesh_vpn_from_local_hypervisors() {
         );
     }
 }
+
+#[test]
+fn atomic_zip_extraction_cleans_up_on_corrupt_archive_and_leaves_no_partial_dest() {
+    use holy_render::engines::provision::extract_zip_archive;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let zip_path = tmp.path().join("corrupt_blender.zip");
+
+    {
+        let f = fs::File::create(&zip_path).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+        // First entry is valid (simulating blender.exe written first by thread 0)
+        zw.start_file("blender-4.3/blender.exe", opts).unwrap();
+        zw.write_all(b"MZ-VALID-BLENDER-EXE").unwrap();
+
+        // Second entry is a compressible payload whose deflated bytes we will intentionally corrupt!
+        zw.start_file("blender-4.3/python/lib/corrupt_module.py", opts)
+            .unwrap();
+        zw.write_all(&vec![b'A'; 4096]).unwrap();
+        zw.finish().unwrap();
+    }
+
+    // Corrupt compressed stream bytes inside the second entry (keeping central directory valid so ZipArchive opens,
+    // then fails mid-extraction when inflating entry #2!)
+    let mut raw = fs::read(&zip_path).unwrap();
+    let needle = b"corrupt_module.py";
+    let pos = raw
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("must find second local file header");
+    let data_offset = pos + needle.len() + 2;
+    for b in &mut raw[data_offset..data_offset + 12] {
+        *b ^= 0xFF;
+    }
+    fs::write(&zip_path, &raw).unwrap();
+
+    let dest_dir = tmp.path().join("blender-4.3-installed");
+    let err = extract_zip_archive(&zip_path, &dest_dir)
+        .expect_err("corrupted zip archive must fail extraction");
+    assert!(
+        !err.to_string().is_empty(),
+        "expected non-empty extraction error"
+    );
+
+    // Atomic staging guarantee: dest_dir MUST NOT exist with a half-extracted blender.exe,
+    // and NO orphaned `.tmp-*` directories may remain in parent!
+    assert!(
+        !dest_dir.exists(),
+        "failed extraction must NOT leave a partial destination directory"
+    );
+    let leftover_tmps: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "staging temp dirs must be cleaned up on extraction failure: {:?}",
+        leftover_tmps
+    );
+}
+
+#[test]
+fn discover_in_dirs_prefers_newer_mtime_and_merges_hints_for_duplicate_cluster_id() {
+    use holy_render::config::ClusterConfig;
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_stale_cwd = tmp.path().join("stale_cwd");
+    let dir_fresh_exe = tmp.path().join("fresh_exe");
+    fs::create_dir_all(&dir_stale_cwd).unwrap();
+    fs::create_dir_all(&dir_fresh_exe).unwrap();
+
+    let mut stale_cfg = ClusterConfig::new_random(47920, 47919);
+    stale_cfg.host_name = "OLD-STALE-HOST".into();
+    stale_cfg.host_hints = vec!["192.168.1.50:47920".into()];
+
+    let mut fresh_cfg = stale_cfg.clone();
+    fresh_cfg.host_name = "FRESH-VPN-HOST".into();
+    fresh_cfg.host_hints = vec!["26.42.10.9:47920".into()];
+
+    let stale_path = dir_stale_cwd.join("holy-render.cluster.json");
+    let fresh_path = dir_fresh_exe.join("holy-render.cluster.json");
+
+    stale_cfg.save_to(&stale_path).unwrap();
+    // Ensure strictly newer filesystem mtime on NTFS/ext4/APFS
+    std::thread::sleep(Duration::from_millis(80));
+    fresh_cfg.save_to(&fresh_path).unwrap();
+
+    // Even when stale_cwd appears FIRST in search_dirs, newer mtime in fresh_exe MUST win,
+    // with fresh hints prioritized first and old hints preserved as fallback!
+    let found = ClusterConfig::discover_in_dirs(&[dir_stale_cwd, dir_fresh_exe]);
+    assert_eq!(found.len(), 1, "duplicate cluster_id must be deduplicated");
+    let (winner, winner_path) = &found[0];
+    assert_eq!(winner.host_name, "FRESH-VPN-HOST");
+    assert_eq!(winner_path, &fresh_path);
+    assert_eq!(
+        winner.host_hints,
+        vec![
+            "26.42.10.9:47920".to_string(),
+            "192.168.1.50:47920".to_string()
+        ]
+    );
+}

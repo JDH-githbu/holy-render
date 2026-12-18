@@ -899,29 +899,60 @@ pub async fn run_distributed_render(
     };
 
     // Automatically include any unpacked external files referenced by `.blend` (e.g. VDBs/caches/textures)
+    // Run hashing in spawn_blocking so multi-GB .vdb caches never stall the Tokio async runtime.
     if let Some(ref p) = blend_probe {
         if opts.sync_dir.is_none() && !p.external_files.is_empty() {
-            if let Some(blend_dir) = opts.path.parent() {
-                let blend_dir_c = fs::canonicalize(blend_dir).unwrap_or_else(|_| blend_dir.to_path_buf());
-                for ext_str in &p.external_files {
-                    let ext_path = PathBuf::from(ext_str);
-                    if !ext_path.is_file() {
-                        continue;
-                    }
-                    let ext_canon = fs::canonicalize(&ext_path).unwrap_or(ext_path);
-                    if let Ok(rel) = ext_canon.strip_prefix(&blend_dir_c) {
-                        let rel_str = rel.to_string_lossy().replace('\\', "/");
-                        if !manifest.iter().any(|m| m.rel_path == rel_str) {
-                            if let Ok((h, sz)) = hash_file(&ext_canon) {
-                                hash_map.entry(h.clone()).or_insert(ext_canon);
-                                manifest.push(ManifestEntry {
-                                    rel_path: rel_str,
-                                    blake3: h,
-                                    size: sz,
-                                });
+            if let Some(blend_dir) = opts.path.parent().map(|d| d.to_path_buf()) {
+                let ext_files = p.external_files.clone();
+                let existing_rels: std::collections::HashSet<String> =
+                    manifest.iter().map(|m| m.rel_path.clone()).collect();
+                let (added_entries, skipped_outside) = tokio::task::spawn_blocking(move || {
+                    let blend_dir_c =
+                        fs::canonicalize(&blend_dir).unwrap_or_else(|_| blend_dir.clone());
+                    let mut added: Vec<(ManifestEntry, PathBuf)> = Vec::new();
+                    let mut outside: Vec<String> = Vec::new();
+                    let mut seen = existing_rels;
+                    for ext_str in ext_files {
+                        let ext_path = PathBuf::from(&ext_str);
+                        if !ext_path.is_file() {
+                            continue;
+                        }
+                        let ext_canon = fs::canonicalize(&ext_path).unwrap_or(ext_path);
+                        match ext_canon.strip_prefix(&blend_dir_c) {
+                            Ok(rel) => {
+                                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                                if seen.insert(rel_str.clone()) {
+                                    if let Ok((h, sz)) = hash_file(&ext_canon) {
+                                        added.push((
+                                            ManifestEntry {
+                                                rel_path: rel_str,
+                                                blake3: h,
+                                                size: sz,
+                                            },
+                                            ext_canon,
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                outside.push(ext_str);
                             }
                         }
                     }
+                    (added, outside)
+                })
+                .await?;
+
+                for (entry, path) in added_entries {
+                    hash_map.entry(entry.blake3.clone()).or_insert(path);
+                    manifest.push(entry);
+                }
+                if !skipped_outside.is_empty() {
+                    tracing::warn!(
+                        "{} external .blend asset(s) live outside the .blend directory (e.g. '{}'); pass `--sync-dir <project_root>` if remote hosts need them unpacked.",
+                        skipped_outside.len(),
+                        skipped_outside[0]
+                    );
                 }
             }
         }
@@ -950,27 +981,51 @@ pub async fn run_distributed_render(
         .await??;
     }
 
-    // 3. Delta-sync assets to all remote hosts in parallel using BLAKE3 CAS
+    // 3. Delta-sync assets to all remote hosts in parallel using BLAKE3 CAS.
+    // Resilient multi-host behavior: if 1 of N hosts disconnects or fails during sync,
+    // exclude only that host and continue rendering on the remaining healthy hosts!
     let mut cas_total_bytes = 0u64;
     let mut cas_uploaded_raw_bytes = 0u64;
     let mut cas_wire_bytes = 0u64;
+    let mut synced_sessions: Vec<Arc<RemoteHostSession>> = Vec::new();
     if !remote_sessions.is_empty() {
         let mut sync_tasks = Vec::new();
         for sess in &remote_sessions {
             let s = Arc::clone(sess);
             let m = manifest.clone();
             let hm = hash_map.clone();
-            sync_tasks.push(tokio::spawn(async move { s.sync_manifest(&m, &hm).await }));
+            sync_tasks.push(tokio::spawn(async move {
+                let res = s.sync_manifest(&m, &hm).await;
+                (s, res)
+            }));
         }
         for st in sync_tasks {
-            let (tot, up_raw, up_wire) = st.await??;
-            cas_total_bytes = cas_total_bytes.max(tot);
-            cas_uploaded_raw_bytes += up_raw;
-            cas_wire_bytes += up_wire;
+            match st.await {
+                Ok((sess, Ok((tot, up_raw, up_wire)))) => {
+                    cas_total_bytes = cas_total_bytes.max(tot);
+                    cas_uploaded_raw_bytes += up_raw;
+                    cas_wire_bytes += up_wire;
+                    synced_sessions.push(sess);
+                }
+                Ok((sess, Err(e))) => {
+                    tracing::warn!(
+                        "Host '{}' ({}) failed during CAS asset sync and was excluded from this job: {e:#}",
+                        sess.host.hostname,
+                        sess.host.address
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!("CAS asset sync task failed and was excluded from this job: {e}");
+                }
+            }
         }
     }
 
-    let cas_saved_bytes = (cas_total_bytes * remote_sessions.len() as u64)
+    if opts.require_remote && synced_sessions.is_empty() {
+        bail!("All remote Holy Render hosts failed during asset sync (--require-remote is set).");
+    }
+
+    let cas_saved_bytes = (cas_total_bytes * synced_sessions.len() as u64)
         .saturating_sub(cas_uploaded_raw_bytes);
 
     emit_ndjson(
@@ -979,6 +1034,7 @@ pub async fn run_distributed_render(
             "event": "sync",
             "job_id": job_id,
             "files": manifest.len(),
+            "synced_hosts": synced_sessions.len(),
             "total_bytes": cas_total_bytes,
             "uploaded_raw_bytes": cas_uploaded_raw_bytes,
             "wire_compressed_bytes": cas_wire_bytes,
@@ -986,7 +1042,7 @@ pub async fn run_distributed_render(
         }),
     );
 
-    // 4. Ensure engines on all remote hosts IN PARALLEL first (so remote ProbeBlend never hits its 60s timeout during a first-time download!)
+    // 4. Ensure engines on all synced remote hosts IN PARALLEL first (so remote ProbeBlend never hits its 60s timeout during a first-time download!)
     let mut ready_remotes: HashMap<String, Arc<RemoteHostSession>> = HashMap::new();
     let mut workers: Vec<WorkerDescriptor> = Vec::new();
 
@@ -996,9 +1052,9 @@ pub async fn run_distributed_render(
         .map(|p| p.eq_ignore_ascii_case("hyperframes"))
         .unwrap_or(false);
 
-    if !remote_sessions.is_empty() {
+    if !synced_sessions.is_empty() {
         let mut eng_tasks = Vec::new();
-        for sess in &remote_sessions {
+        for sess in &synced_sessions {
             let s = Arc::clone(sess);
             let ek = engine_kind.clone();
             let req_ver = required_engine_version.clone();
@@ -1045,7 +1101,7 @@ pub async fn run_distributed_render(
                 .probe_blend(&job_id, &entry_rel_path, manifest.clone())
                 .await
             {
-                required_engine_version = Some(p.blender_version.clone());
+                required_engine_version = Some(p.file_version.clone());
                 blend_probe = Some(p);
             }
         }
@@ -1642,7 +1698,7 @@ pub async fn run_distributed_render(
         }
     }
 
-    for sess in &remote_sessions {
+    for sess in &synced_sessions {
         sess.notify_job_finished(&job_id).await;
     }
 

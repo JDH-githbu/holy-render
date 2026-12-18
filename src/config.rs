@@ -376,20 +376,105 @@ impl ClusterConfig {
         )
     }
 
+    /// Discover all `*.cluster.json` files inside a specific list of directories.
+    /// When duplicate copies of the same `cluster_id` exist across directories (e.g., an older
+    /// stale kit in `cwd` and a freshly exported kit next to `holy-render.exe`), prefers the
+    /// file with the newest modification timestamp (`mtime`) and merges unique `host_hints`
+    /// (newest hints first) so stale copies never shadow updated clusters.
+    pub fn discover_in_dirs(search_dirs: &[PathBuf]) -> Vec<(Self, PathBuf)> {
+        use std::collections::{HashMap, HashSet};
+        use std::time::SystemTime;
+
+        fn merge_unique_hints(primary: &mut Vec<String>, extra: &[String]) {
+            for h in extra {
+                if !primary.iter().any(|p| p == h) {
+                    primary.push(h.clone());
+                }
+            }
+            primary.truncate(16);
+        }
+
+        let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+        let mut ordered_ids: Vec<String> = Vec::new();
+        let mut best_by_id: HashMap<String, (ClusterConfig, PathBuf, SystemTime)> = HashMap::new();
+
+        for dir in search_dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            let canon_dir = clean_canonical_path(dir);
+            if !visited_dirs.insert(canon_dir) {
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            let mut cluster_files: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| n.ends_with(".cluster.json"))
+                            .unwrap_or(false)
+                })
+                .collect();
+            cluster_files.sort();
+            for p in cluster_files {
+                let Ok(mut cfg) = Self::load_from(&p) else {
+                    continue;
+                };
+                let mtime = std::fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                let cid = cfg.cluster_id.clone();
+
+                match best_by_id.get_mut(&cid) {
+                    None => {
+                        ordered_ids.push(cid.clone());
+                        best_by_id.insert(cid, (cfg, p, mtime));
+                    }
+                    Some((existing_cfg, existing_path, existing_mtime)) => {
+                        if mtime > *existing_mtime {
+                            // Newer kit wins; retain older hints as lower-priority fallbacks
+                            merge_unique_hints(&mut cfg.host_hints, &existing_cfg.host_hints);
+                            *existing_cfg = cfg;
+                            *existing_path = p;
+                            *existing_mtime = mtime;
+                        } else {
+                            // Existing copy is newer or same mtime; merge any extra hints
+                            merge_unique_hints(&mut existing_cfg.host_hints, &cfg.host_hints);
+                        }
+                    }
+                }
+            }
+        }
+
+        ordered_ids
+            .into_iter()
+            .filter_map(|id| best_by_id.remove(&id).map(|(c, p, _)| (c, p)))
+            .collect()
+    }
+
     /// Load ONE or MORE cluster configs so a single client can unite multiple independent Host clusters
     /// simultaneously (e.g. `--config pc1.cluster.json --config friend2.cluster.json`, or dropping multiple
     /// `*.cluster.json` files next to `holy-render.exe` or inside `./clusters/`).
     pub fn discover_all(explicit: &[PathBuf]) -> Result<Vec<(Self, PathBuf)>> {
         let mut results: Vec<(Self, PathBuf)> = Vec::new();
-        let mut seen_ids = std::collections::HashSet::new();
 
-        fn push_if_new(
-            results: &mut Vec<(ClusterConfig, PathBuf)>,
-            seen_ids: &mut std::collections::HashSet<String>,
-            cfg: ClusterConfig,
-            path: PathBuf,
-        ) {
-            if seen_ids.insert(cfg.cluster_id.clone()) {
+        fn push_or_merge(results: &mut Vec<(ClusterConfig, PathBuf)>, cfg: ClusterConfig, path: PathBuf) {
+            if let Some((existing, _)) = results
+                .iter_mut()
+                .find(|(c, _)| c.cluster_id == cfg.cluster_id)
+            {
+                for h in &cfg.host_hints {
+                    if !existing.host_hints.iter().any(|e| e == h) {
+                        existing.host_hints.push(h.clone());
+                    }
+                }
+                existing.host_hints.truncate(16);
+            } else {
                 results.push((cfg, path));
             }
         }
@@ -397,7 +482,7 @@ impl ClusterConfig {
         if !explicit.is_empty() {
             for p in explicit {
                 let cfg = Self::load_from(p)?;
-                push_if_new(&mut results, &mut seen_ids, cfg, p.clone());
+                push_or_merge(&mut results, cfg, p.clone());
             }
             return Ok(results);
         }
@@ -408,7 +493,7 @@ impl ClusterConfig {
                 for seg in std::env::split_paths(trimmed) {
                     if !seg.as_os_str().is_empty() {
                         let cfg = Self::load_from(&seg)?;
-                        push_if_new(&mut results, &mut seen_ids, cfg, seg);
+                        push_or_merge(&mut results, cfg, seg);
                     }
                 }
                 if !results.is_empty() {
@@ -432,37 +517,13 @@ impl ClusterConfig {
         search_dirs.push(app_data_dir());
         search_dirs.push(app_data_dir().join("clusters"));
 
-        for dir in search_dirs {
-            if !dir.is_dir() {
-                continue;
-            }
-            let Ok(rd) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            let mut cluster_files: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.is_file()
-                        && p.file_name()
-                            .and_then(|n| n.to_str())
-                            .map(|n| n.ends_with(".cluster.json"))
-                            .unwrap_or(false)
-                })
-                .collect();
-            cluster_files.sort();
-            for p in cluster_files {
-                if let Ok(cfg) = Self::load_from(&p) {
-                    push_if_new(&mut results, &mut seen_ids, cfg, p);
-                }
-            }
-        }
+        results = Self::discover_in_dirs(&search_dirs);
 
         if results.is_empty() {
             let host_path = host_config_path();
             if host_path.is_file() {
                 let hc = HostConfig::load_from(&host_path)?;
-                push_if_new(&mut results, &mut seen_ids, hc.cluster, host_path);
+                push_or_merge(&mut results, hc.cluster, host_path);
             }
         }
 

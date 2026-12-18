@@ -54,10 +54,22 @@ fn check_windows_firewall() -> (bool, String) {
         ])
         .output();
     match out {
-        Ok(o) if o.status.success() => (
-            true,
-            "Inbound LAN firewall rules for Holy Render Host are configured.".into(),
-        ),
+        Ok(o) if o.status.success() => {
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            if stdout.contains("26.0.0.0") {
+                (
+                    true,
+                    "Inbound LAN + Mesh-VPN firewall rules for Holy Render Host are configured."
+                        .into(),
+                )
+            } else {
+                (
+                    false,
+                    "Legacy Windows Firewall rule detected (LAN LocalSubnet only; Mesh-VPN ranges like Radmin/Tailscale missing). Run `holy-render.exe doctor --fix-firewall` once to upgrade the rules cleanly."
+                        .into(),
+                )
+            }
+        }
         _ => (
             false,
             "No dedicated Windows Firewall rule detected yet. On the Host PC, run `holy-render.exe doctor --fix-firewall` once (not needed on the client laptop).".into(),
@@ -86,6 +98,27 @@ pub fn fix_windows_firewall(tcp_port: u16, discovery_port: u16) -> Result<String
     // Allow LocalSubnet + private RFC1918 + Mesh VPN ranges (Radmin VPN 26/8, Tailscale 100.64/10, Hamachi 25/8),
     // while keeping the public internet blocked!
     let remote_scope = "LocalSubnet,26.0.0.0/8,100.64.0.0/10,25.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
+
+    // Remove any legacy rules with the same names first so upgrading from v0.1.0 never leaves stale duplicates.
+    let delete_cmds = [
+        vec![
+            "advfirewall",
+            "firewall",
+            "delete",
+            "rule",
+            "name=Holy Render Host TCP",
+        ],
+        vec![
+            "advfirewall",
+            "firewall",
+            "delete",
+            "rule",
+            "name=Holy Render Host UDP Discovery",
+        ],
+    ];
+    for args in &delete_cmds {
+        let _ = Command::new("netsh").args(args).output();
+    }
 
     let cmds = [
         vec![
@@ -126,13 +159,15 @@ pub fn fix_windows_firewall(tcp_port: u16, discovery_port: u16) -> Result<String
 
     if all_ok {
         return Ok(format!(
-            "Added LAN + Mesh-VPN Windows Firewall rules for TCP {tcp_p} and UDP {udp_p}."
+            "Configured LAN + Mesh-VPN Windows Firewall rules for TCP {tcp_p} and UDP {udp_p} (replaced any legacy rules)."
         ));
     }
 
-    // Attempt UAC elevation for netsh commands
+    // Attempt UAC elevation for netsh commands (delete legacy rules first, then add clean rules)
     let script = format!(
-        "netsh advfirewall firewall add rule name=\"Holy Render Host TCP\" dir=in action=allow protocol=TCP profile=any localport={tcp_p} remoteip={remote_scope}; \
+        "netsh advfirewall firewall delete rule name=\"Holy Render Host TCP\" | Out-Null; \
+         netsh advfirewall firewall delete rule name=\"Holy Render Host UDP Discovery\" | Out-Null; \
+         netsh advfirewall firewall add rule name=\"Holy Render Host TCP\" dir=in action=allow protocol=TCP profile=any localport={tcp_p} remoteip={remote_scope}; \
          netsh advfirewall firewall add rule name=\"Holy Render Host UDP Discovery\" dir=in action=allow protocol=UDP profile=any localport={udp_p} remoteip={remote_scope}"
     );
     let elev = Command::new("powershell")
@@ -148,10 +183,10 @@ pub fn fix_windows_firewall(tcp_port: u16, discovery_port: u16) -> Result<String
 
     match elev {
         Ok(s) if s.success() => Ok(format!(
-            "Requested elevation and added LAN + Mesh-VPN Windows Firewall rules for TCP {tcp_p} and UDP {udp_p}."
+            "Requested elevation and updated LAN + Mesh-VPN Windows Firewall rules for TCP {tcp_p} and UDP {udp_p}."
         )),
         _ => anyhow::bail!(
-            "Administrator privileges required to add firewall rules. Run an elevated PowerShell and execute:\n  {script}"
+            "Administrator privileges required to update firewall rules. Run an elevated PowerShell and execute:\n  {script}"
         ),
     }
 }

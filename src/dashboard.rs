@@ -96,6 +96,8 @@ pub struct DashboardSnapshot {
     pub nodes: Vec<DashboardNode>,
     pub engines: Vec<EngineInstall>,
     pub active_job: Option<DashboardActiveJob>,
+    #[serde(default)]
+    pub active_jobs: Vec<DashboardActiveJob>,
     pub active_jobs_count: usize,
     /// Monotonic counter bumped whenever a new rendered preview PNG is ready at `/api/preview`.
     /// Avoids flooding WebSocket broadcasts with multi-megabyte base64 payloads!
@@ -156,6 +158,7 @@ impl DashboardHub {
             nodes: vec![host_node],
             engines,
             active_job: None,
+            active_jobs: Vec::new(),
             active_jobs_count: 0,
             latest_preview_version: 0,
             latest_preview_label: None,
@@ -290,12 +293,19 @@ impl DashboardHub {
             }
             job.completed_tasks = job.tasks.iter().filter(|t| t.status == "done").count();
 
-            let updated = job.clone();
-            let count = jobs.len();
+            let mut all_jobs: Vec<DashboardActiveJob> = jobs.values().cloned().collect();
+            all_jobs.sort_by(|a, b| a.job_id.cmp(&b.job_id));
+            let count = all_jobs.len();
             drop(jobs);
 
             let mut snap = self.snapshot.write().await;
-            snap.active_job = Some(updated);
+            // Sticky deterministic selection: keep focusing the currently displayed job while it is
+            // still running so concurrent clients never cause the dashboard view to flicker!
+            let current_id = snap.active_job.as_ref().map(|j| j.job_id.clone());
+            snap.active_job = current_id
+                .and_then(|cid| all_jobs.iter().find(|j| j.job_id == cid).cloned())
+                .or_else(|| all_jobs.first().cloned());
+            snap.active_jobs = all_jobs;
             snap.active_jobs_count = count;
             if status == "done" {
                 snap.total_tasks_served += 1;
@@ -318,12 +328,17 @@ impl DashboardHub {
         {
             let mut jobs = self.active_jobs.write().await;
             jobs.remove(job_id);
-            let next_active = jobs.values().next().cloned();
-            let count = jobs.len();
+            let mut all_jobs: Vec<DashboardActiveJob> = jobs.values().cloned().collect();
+            all_jobs.sort_by(|a, b| a.job_id.cmp(&b.job_id));
+            let count = all_jobs.len();
             drop(jobs);
 
             let mut snap = self.snapshot.write().await;
-            snap.active_job = next_active;
+            let current_id = snap.active_job.as_ref().map(|j| j.job_id.clone());
+            snap.active_job = current_id
+                .and_then(|cid| all_jobs.iter().find(|j| j.job_id == cid).cloned())
+                .or_else(|| all_jobs.first().cloned());
+            snap.active_jobs = all_jobs;
             snap.active_jobs_count = count;
         }
         self.broadcast().await;

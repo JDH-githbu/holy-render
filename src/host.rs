@@ -282,20 +282,39 @@ impl Drop for RenderAwakeGuard {
 
 #[cfg(windows)]
 fn set_system_awake(keep_awake: bool) {
+    use std::sync::mpsc as std_mpsc;
+    use std::sync::OnceLock;
+
     const ES_CONTINUOUS: u32 = 0x8000_0000;
     const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
     #[link(name = "kernel32")]
     extern "system" {
         fn SetThreadExecutionState(esFlags: u32) -> u32;
     }
-    let flags = if keep_awake {
-        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
-    } else {
-        ES_CONTINUOUS
-    };
-    unsafe {
-        let _ = SetThreadExecutionState(flags);
-    }
+
+    // SetThreadExecutionState is bound to the calling OS thread!
+    // Always route acquire/release through ONE dedicated OS thread so Tokio work-stealing
+    // can never strand ES_CONTINUOUS on a different worker thread.
+    static POWER_TX: OnceLock<std_mpsc::Sender<bool>> = OnceLock::new();
+    let tx = POWER_TX.get_or_init(|| {
+        let (tx, rx) = std_mpsc::channel::<bool>();
+        let _ = std::thread::Builder::new()
+            .name("holy-power-guard".into())
+            .spawn(move || {
+                while let Ok(awake) = rx.recv() {
+                    let flags = if awake {
+                        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+                    } else {
+                        ES_CONTINUOUS
+                    };
+                    unsafe {
+                        let _ = SetThreadExecutionState(flags);
+                    }
+                }
+            });
+        tx
+    });
+    let _ = tx.send(keep_awake);
 }
 
 #[cfg(not(windows))]
